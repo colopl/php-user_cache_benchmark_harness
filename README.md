@@ -39,6 +39,61 @@ separate tests, not performance workloads.
 The report records skipped conditions instead of presenting them as timings.
 A `--quick` report is marked as a smoke run and is not a performance conclusion.
 
+## FPM request instruction counts
+
+```sh
+# Instructions of one FPM benchmark request per case, for one build or two.
+./benchmark.sh --fpm-instructions --php-cgi /path/to/current/sapi/cgi/php-cgi \
+    --before /path/to/baseline/sapi/cgi/php-cgi
+./benchmark.sh --fpm-instructions --modes once --cases constant_array,raw_model_object
+```
+
+FPM one-fetch timings move by a few percent between sessions, so small
+before/after differences cannot be judged from wall-clock time. This mode
+replays the FPM read workloads through `php-cgi` under callgrind: the
+benchmark endpoint `public/user_cache_fpm_read_bench.php` is primed once and
+then served as N sequential requests in one process (`-T N`), which is how an
+FPM worker handles them. The instructions of one request are the difference
+between two request counts divided by the difference of the counts, so start
+up and shut down cancel out. `once` fetches one value per request and `hot`
+fetches 100, matching the FPM sections of the standard suite; the default case
+lists are read from `benchmark.sh`.
+
+Each build gets a private `user_cache.lockfile_path`, so the builds use
+separate boundary segments; the segments are removed afterwards. Builds are
+measured in parallel, since instruction counts do not depend on CPU load. The
+results are written to `results/fpm-instructions-*/fpm-instructions.json`
+and printed as a table; `--keep-profiles` keeps the callgrind profiles for
+`callgrind_annotate`. Valgrind and a `php-cgi` of each build are required.
+
+## CLI operation instruction counts
+
+```sh
+# Instructions of one CLI read, write and bulk operation per case.
+./benchmark.sh --cli-instructions --php /path/to/current/sapi/cli/php \
+    --before /path/to/baseline/sapi/cli/php
+./benchmark.sh --cli-instructions --modes read,bulk --cases constant_array,fetch_multiple_128
+```
+
+CLI read and bulk timings move by 10 to 20 percent between runs on the same
+build, so this mode compares them by instruction count, like the FPM mode
+above. `scripts/cli_instructions_driver.php` runs the loop of the standard
+suite for one case: `read` stores the payload once and repeats the fetch
+(with the case's probe and mutation) N times, `write` stores into the 32-key
+space N times, and `bulk` fetches 32 or 128 keys with `fetchMultiple()`
+(`fetch_multiple_32`, `fetch_multiple_128`) or with one `fetch()` per key
+(`fetch_loop_32`, `fetch_loop_128`). Each case runs under callgrind for two
+values of N (100 and 300 for read and write, 50 and 150 for bulk), and the
+instructions of one operation are the difference divided by the difference of
+N, so start up, the store before the loop and shut down cancel out.
+
+`--cases` takes read / write cases and bulk cases in one list; each mode uses
+its own kind. The PHP processes run with `-n` and the settings of the CLI
+suite (OPcache on, JIT off, `user_cache.shm_size` 64M), four at a time
+(`--jobs`). Results are written to
+`results/cli-instructions-*/cli-instructions.json`; `--keep-profiles` keeps
+the callgrind profiles.
+
 ## FrankenPHP persistence comparison
 
 ```sh
@@ -59,6 +114,11 @@ A `--quick` report is marked as a smoke run and is not a performance conclusion.
 ```
 
 The output is **[BENCH_RESULT_PERSISTENCE.html](BENCH_RESULT_PERSISTENCE.html)**.
+It follows the layout of `BENCH_RESULT.html`: summary cards and a summary
+table, ratio matrices, per-case tables for PHP fetch batches, HTTP scaling and
+memory, then A/A noise, the raw helper diagnostic, environment, provenance and
+notes. Only paired 95% intervals that exclude 1.00x count as wins; every case
+stays visible. The published copy links back to `BENCH_RESULT.html`.
 Raw samples, build metadata, checksums and a machine-readable summary are kept
 under `results/persistence-*/`. Use `--help` after each mode for all options.
 Each run also saves `source-inputs.tar.gz` before timing: the exact PHP input
@@ -66,8 +126,10 @@ tree, including uncommitted files, plus verified fixtures, Go hosts, adapter,
 configuration and measurement scripts. This preserves the inputs when a later
 build replaces `runtime/frankenphp/`. Executables, libraries and downloaded Go
 dependencies are not bundled; their hashes or pinned module versions are
-recorded. The HTML embeds its aggregate JSON for offline viewing; raw samples
-and the source archive remain separate files in the result directory.
+recorded. The HTML embeds its aggregate JSON (used by the `BENCH_RESULT.html`
+summary) but does not link to any result file: raw samples, logs, the aggregate
+JSON and the source archive stay in the local result directory and are not
+published with the HTML.
 Both benchmark modes share the existing process lock with the standard suite;
 FrankenPHP is built before any timed samples begin.
 `BENCH_RESULT.html` summarizes this report and links to it; after a new
@@ -172,13 +234,34 @@ Per-run artifacts land in `results/<base>/run1..runN/` (each with its own
 `report.html`), the aggregate in `results/<base>/median/`, and the combined
 median report in `BENCH_RESULT.html`.
 
-The combined report opens with a head-to-head against APCu/igbinary: per-section
+The combined report starts with a "How to read" box, a contents list and one
+card per scenario (how often UserCache is fastest and its geometric-mean speedup
+over each backend). Next comes a head-to-head against APCu/igbinary: per-section
 UserCache wins, geometric-mean and extreme speedups, a per-workload speedup
 table and the bulk-read comparison. When `BENCH_RESULT_PERSISTENCE.html` exists
 it also summarizes the FrankenPHP comparison from the aggregate JSON embedded in
 that file (paired ratios with their 95% intervals, A/A noise, HTTP scaling) and
 links to it. Set `PERSISTENCE_REPORT=` to leave it out, or to another path to
-use a different report.
+use a different report. Every section starts with a line on what it measures.
+
+Both reports use one ratio direction: a speedup is the other backend's time
+divided by the UserCache time, and the FrankenPHP throughput ratio is the
+UserCache throughput divided by the reference throughput, so above 1.00x
+UserCache is faster everywhere. The FrankenPHP report shows the reciprocal of
+the measured time ratio (`paired_ratio`, UserCache time / reference time); its
+embedded JSON keeps the measured direction.
+
+`BENCH_RESULT.html` embeds its data as JSON in
+`<script id="embedded-result" type="application/json">`
+(`schema: "user_cache_benchmark_report"`, `schema_version: 1`):
+`summary` holds the numbers behind the cards and summary tables
+(`scenarios`, `vs_apcu_igbinary`, `bulk_read`, `frankenphp`), `results`
+holds every input median JSON unchanged with its source path, and
+`conventions` defines each ratio. For example:
+
+```sh
+python3 -c 'import json,re,sys; html=open(sys.argv[1]).read(); d=json.loads(re.search(r"<script id=\"embedded-result\" type=\"application/json\">(.*?)</script>", html, re.S).group(1)); print(json.dumps(d["summary"]["vs_apcu_igbinary"]["cli_read"]["geomean_speedup"]))' BENCH_RESULT.html
+```
 
 `--render-only --results-dir DIR` re-renders `--output` from an existing results
 directory (its `median/` aggregate when present) without measuring, for example
@@ -373,6 +456,8 @@ python3 -m unittest discover -s scripts/microbench/tests -v
 python3 tests/persistence_report.py
 python3 tests/persistence_artifacts.py
 python3 tests/build_frankenphp.py
+python3 tests/fpm_instructions.py
+python3 tests/cli_instructions.py
 ../sapi/cli/php tests/render_report_fpm_serializer_split.php
 ../sapi/cli/php tests/render_report_summaries.php
 ../sapi/cli/php tests/benchmark_comparison.php

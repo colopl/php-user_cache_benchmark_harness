@@ -203,7 +203,7 @@ def main():
     run(['git', 'apply', '--check', str(ASSETS / 'adapter.patch')], franken, logs / 'adapter-check.log')
     run(['git', 'apply', str(ASSETS / 'adapter.patch')], franken, logs / 'adapter-apply.log')
     adapted = (franken / 'frankenphp.c').read_text()
-    if 'UC_BENCH_REFERENCE' not in adapted or 'php_user_cache_opt_in' not in adapted:
+    if 'UC_BENCH_REFERENCE' not in adapted or 'php_ucache_opt_in' not in adapted:
         raise RuntimeError('adapter patch did not modify the exported FrankenPHP source')
     shutil.copy2(ASSETS / 'user_cache_bench.h', franken / 'user_cache_bench.h')
     for host, filename in [('bench', 'main.go'), ('scale', 'scale.go')]:

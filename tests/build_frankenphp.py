@@ -84,7 +84,7 @@ class BuilderTest(unittest.TestCase):
 @@ -1 +1,3 @@
  /* synthetic upstream */
 +#define UC_BENCH_REFERENCE 1
-+/* php_user_cache_opt_in integration */
++/* php_ucache_opt_in integration */
 ''')
         self.commands = []
         self.real_run = builder.run
@@ -161,7 +161,7 @@ class BuilderTest(unittest.TestCase):
         adapted = (exported / 'frankenphp.c').read_text()
         self.assertIn('/* synthetic upstream */', adapted)
         self.assertIn('UC_BENCH_REFERENCE', adapted)
-        self.assertIn('php_user_cache_opt_in', adapted)
+        self.assertIn('php_ucache_opt_in', adapted)
         self.assertNotIn('uncommitted upstream change', adapted)
         self.assertEqual((exported / 'zval.h').read_text(), '/* unchanged helper */\n')
         self.assertNotIn('Skipped patch', (self.work / 'logs/adapter-apply.log').read_text())

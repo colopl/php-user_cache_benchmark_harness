@@ -6,6 +6,12 @@ require_once __DIR__ . '/BenchmarkComparison.php';
 
 final class UcPerformanceReport
 {
+	private const PRIMARY_RIVAL = 'apcu_igbinary';
+	private const EMBEDDED_ID = 'embedded-result';
+	private const REPORT_SCHEMA = 'user_cache_benchmark_report';
+	private const REPORT_SCHEMA_VERSION = 1;
+	private const AA_NOISE_LIMIT = 0.02;
+
 	private ?string $cliReadPath = null;
 	private ?string $cliWritePath = null;
 	private ?string $residentPath = null;
@@ -99,7 +105,8 @@ final class UcPerformanceReport
 	{
 		fwrite(STDOUT, "Usage: php scripts/render_user_cache_performance_report.php [--cli-read FILE] [--cli-write FILE] [--resident FILE] [--fpm-once FILE] [--fpm-hot FILE] [--bulk FILE]... [--persistence FILE] [--cpus LIST] [--output FILE]\n"
 			. "  --persistence FILE   BENCH_RESULT_PERSISTENCE.html (embedded aggregate JSON) or its result.json; adds a FrankenPHP summary\n"
-			. "  --cpus LIST          CPU set the measurements were pinned to\n");
+			. "  --cpus LIST          CPU set the measurements were pinned to\n"
+			. "The report embeds its summary and every input file as JSON in <script id=\"" . self::EMBEDDED_ID . "\" type=\"application/json\">.\n");
 	}
 
 	private function readFpmRuns(array $paths): array
@@ -119,19 +126,31 @@ final class UcPerformanceReport
 
 	private function render(?array $cliRead, ?array $cliWrite, ?array $resident, array $fpmOnceRuns, array $fpmHotRuns, array $bulkRuns, ?array $persistence): string
 	{
-		$cards = [];
-		if ($cliRead !== null) {
-			$cards[] = $this->winnerCard('CLI repeated read', $cliRead['read'] ?? [], 'median_us');
-		}
-		if ($cliWrite !== null && ($cliWrite['write'] ?? []) !== []) {
-			$cards[] = $this->winnerCard('CLI store', $cliWrite['write'] ?? [], 'median_us');
-		}
-		foreach ($fpmOnceRuns as $run) {
-			$cards[] = $this->winnerCard('FPM one fetch/request (' . $run['label'] . ')', $run['data']['results'] ?? [], 'median_server_us_per_op');
-		}
-		foreach ($fpmHotRuns as $run) {
-			$cards[] = $this->winnerCard('FPM hot read (' . $run['label'] . ')', $run['data']['results'] ?? [], 'median_server_us_per_op');
-		}
+		$generatedAt = gmdate(DATE_ATOM);
+		$aggregation = $this->aggregation($cliRead, $cliWrite, $resident, $fpmOnceRuns, $fpmHotRuns, $bulkRuns);
+		$scenarios = $this->scenarios($cliRead, $cliWrite, $fpmOnceRuns, $fpmHotRuns);
+		$headToHead = $this->headToHead(self::PRIMARY_RIVAL, $cliRead, $cliWrite, $fpmOnceRuns, $fpmHotRuns);
+		$bulk = $this->bulkSummaries($bulkRuns);
+		$persistenceSummary = $persistence !== null ? $this->persistenceSummary($persistence) : null;
+
+		$sections = [
+			['summary-apcu-igbinary', 'vs ' . $this->backendLabel(self::PRIMARY_RIVAL), $this->headToHeadSection(self::PRIMARY_RIVAL, $headToHead, $bulkRuns)],
+			['summary-frankenphp', 'vs FrankenPHP', $this->persistenceSection($persistence, $persistenceSummary)],
+			['cli-read', 'CLI read', $this->cliSection('cli-read', 'CLI Repeated Read', $cliRead, 'read', 'mean_operation_us', null)],
+			['cli-store', 'CLI store', $this->cliSection('cli-store', 'CLI Store', $cliWrite, 'write', 'mean_store_us', 'store-tradeoff-note')],
+			['fpm-once', 'FPM one fetch', $this->fpmSection('fpm-once', 'FPM One Fetch Per Request', $fpmOnceRuns, false)],
+			['fpm-hot', 'FPM hot read', $this->fpmSection('fpm-hot', 'FPM Hot Read', $fpmHotRuns, true)],
+			['memory', 'Memory', UcBenchComparison::memoryTable($cliRead['read'] ?? [], $this->backendLabel(...), 'memory')],
+			['resident', 'Resident probe', $this->residentTable($resident, $cliRead)],
+			['bulk-read', 'Bulk read', $this->bulkTables($bulkRuns)],
+			['workloads', 'Workloads', $this->workloadsSection($cliRead, $cliWrite, $resident, $fpmOnceRuns, $fpmHotRuns, $bulkRuns)],
+			['notes', 'Notes', $this->notesSection()],
+			['environment', 'Environment', $this->environmentSection($cliRead, $fpmOnceRuns, $fpmHotRuns)],
+			['data', 'Data', $this->dataSection($cliRead, $fpmOnceRuns, $fpmHotRuns, $bulkRuns)],
+		];
+		$sections = array_values(array_filter($sections, static fn (array $section): bool => $section[2] !== ''));
+		$embedded = $this->embeddedData($generatedAt, $aggregation, $scenarios, $headToHead, $bulk, $persistenceSummary, $cliRead, $cliWrite, $resident, $fpmOnceRuns, $fpmHotRuns, $bulkRuns);
+
 		return '<!doctype html>
 <html lang="en">
 <head>
@@ -181,6 +200,16 @@ p {
   color: var(--muted);
   line-height: 1.55;
 }
+a {
+  color: var(--accent);
+}
+.toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 14px 0;
+  font-size: 14px;
+}
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
@@ -225,10 +254,21 @@ p {
   background: var(--panel);
   padding: 10px 12px;
 }
+.note ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+.note li {
+  margin: 2px 0;
+  line-height: 1.5;
+}
 .warn {
   border-color: #edc36a;
   background: var(--warn-soft);
   color: var(--warn);
+}
+.table-wrap {
+  overflow-x: auto;
 }
 table {
   width: 100%;
@@ -297,26 +337,194 @@ code {
 <body>
 <main>
 <h1>UserCache\Cache Performance Report</h1>
-<p>Generated at <code>' . self::h(gmdate(DATE_ATOM)) . '</code>. Times are in microseconds; lower is faster. Faster lists every measured backend in ascending time order: 1.00x is fastest, and each other ratio is its time divided by the fastest time. Green cells mark the fastest measurements, including ties.</p>
+' . $this->header($generatedAt, $aggregation, $scenarios) . '
 ' . $this->relatedReports() . '
-<div class="cards">' . implode('', $cards) . '</div>
-' . $this->headToHeadSection('apcu_igbinary', $cliRead, $cliWrite, $fpmOnceRuns, $fpmHotRuns, $bulkRuns) . '
-' . $this->persistenceSection($persistence) . '
-' . $this->environmentSection($cliRead, $fpmOnceRuns, $fpmHotRuns) . '
-' . ($cliRead !== null ? $this->cacheReadTable('CLI Repeated Read', $cliRead['read'] ?? [], 'median_us', 'mean_operation_us', false, null, 'mean') : '') . '
-' . ($cliWrite !== null ? $this->cacheReadTable('CLI Store', $cliWrite['write'] ?? [], 'median_us', 'mean_store_us', false, 'store-tradeoff-note', 'mean') : '') . '
-' . $this->fpmTables('FPM One Fetch Per Request', $fpmOnceRuns) . '
-' . $this->fpmTables('FPM Hot Read', $fpmHotRuns) . '
-' . UcBenchComparison::memoryTable($cliRead['read'] ?? [], $this->backendLabel(...)) . '
-' . $this->residentTable($resident, $cliRead) . '
-' . $this->bulkTables($bulkRuns) . '
-' . $this->artifactTable() . '
-' . $this->workloadsSection($cliRead, $cliWrite, $resident, $fpmOnceRuns, $fpmHotRuns, $bulkRuns) . '
-' . $this->notesSection() . '
+' . $this->contents($sections) . '
+<div class="cards">' . $this->cards($scenarios, $bulk, $persistenceSummary) . '</div>
+' . implode("\n", array_column($sections, 2)) . '
 </main>
+<script id="' . self::EMBEDDED_ID . '" type="application/json">' . $this->encodeEmbedded($embedded) . '</script>
 </body>
 </html>
 ';
+	}
+
+	private function header(string $generatedAt, ?string $aggregation, array $scenarios): string
+	{
+		$rivals = [];
+		foreach ($scenarios as $scenario) {
+			foreach (array_keys($scenario['geomean_speedup']) as $backend) {
+				$rivals[$backend] = $this->backendLabel($backend);
+			}
+		}
+		$compared = $rivals !== [] ? ' with ' . self::h($this->sentenceList(array_values($rivals))) : '';
+
+		return '<p>Compares <code>UserCache\Cache</code>' . $compared . ' on the same machine'
+			. ($aggregation !== null ? '. Every value is the ' . self::h($aggregation) : '')
+			. ($this->cpus !== null ? ', with all measurements pinned to CPUs ' . self::h($this->cpus) : '')
+			. '. Generated at <code>' . self::h($generatedAt) . '</code>.</p>'
+			. '<div class="note"><strong>How to read this report</strong><ul>'
+			. '<li>Times are microseconds (µs) per operation, or per batch for bulk reads; lower is faster.</li>'
+			. '<li><strong>Speedup</strong> is the other backend time divided by the UserCache time: above 1.00x UserCache is faster (green), below 1.00x it is slower (amber).</li>'
+			. '<li><strong>Faster</strong> lists the backends from fastest to slowest, each as its time divided by the fastest time; the fastest cell is green, including ties.</li>'
+			. '<li>Workload names link to a description of what each workload measures. The data behind this page is embedded as JSON (see <a href="#data">Data</a>).</li>'
+			. '</ul></div>';
+	}
+
+	private function contents(array $sections): string
+	{
+		$html = '<nav class="toc" aria-label="Contents"><strong>Contents</strong>';
+		foreach ($sections as [$id, $title]) {
+			$html .= '<a href="#' . self::h($id) . '">' . self::h($title) . '</a>';
+		}
+
+		return $html . '</nav>';
+	}
+
+	private function cards(array $scenarios, array $bulk, ?array $persistenceSummary): string
+	{
+		$cards = [];
+		foreach ($scenarios as $scenario) {
+			$entries = [];
+			foreach ($scenario['geomean_speedup'] as $backend => $speedup) {
+				$entries['vs ' . $this->backendLabel($backend)] = $this->fasterText($speedup['geomean']);
+			}
+			$note = $scenario['key'] === 'cli_store' ? '<a class="note-link" href="#store-tradeoff-note">why stores are slower</a>' : '';
+			$cards[] = $this->card($scenario['title'], 'UserCache fastest in ' . $scenario['user_cache_fastest'] . '/' . $scenario['workloads'], 'Geomean across workloads', $entries, $note);
+		}
+
+		if ($bulk !== []) {
+			$fastest = count(array_filter($bulk, static fn (array $row): bool => $row['user_cache_fastest']));
+			$entries = [];
+			foreach ($bulk as $row) {
+				if ($row['fastest_other'] !== null) {
+					$entries[$this->keysLabel($row['keys']) . ' vs ' . $this->backendLabel($row['fastest_other'])] = $this->fasterText($row['speedup_vs_fastest_other']);
+				}
+			}
+			$cards[] = $this->card('Bulk read with fetchMultiple()', 'UserCache fastest at ' . $fastest . '/' . count($bulk) . ' key counts', 'Against the fastest other backend', $entries);
+		}
+
+		if ($persistenceSummary !== null && $persistenceSummary['performance_evidence'] && $persistenceSummary['groups'] !== []) {
+			$group = $persistenceSummary['groups'][0];
+			$cards[] = $this->card('FrankenPHP: ' . $group['title'] . ' vs zval.h reference', 'UserCache faster in ' . $group['user_cache_faster'] . '/' . $group['cases'], 'Paired 95% intervals', [
+				'Geomean' => $this->fasterText($group['geomean']),
+				'Reference faster' => (string) $group['reference_faster'],
+				'Within noise' => (string) $group['within_interval'],
+			]);
+		}
+
+		return implode('', $cards);
+	}
+
+	private function card(string $title, string $headline, string $caption, array $entries, string $extra = ''): string
+	{
+		$html = '<div class="card">' . self::h($title) . '<strong>' . self::h($headline) . '</strong>';
+		if ($entries !== []) {
+			$html .= '<span class="small">' . self::h($caption) . '</span><dl class="ratio-list">';
+			foreach ($entries as $term => $value) {
+				$html .= '<dt>' . self::h((string) $term) . '</dt><dd>' . self::h($value) . '</dd>';
+			}
+			$html .= '</dl>';
+		}
+
+		return $html . $extra . '</div>';
+	}
+
+	private function scenarios(?array $cliRead, ?array $cliWrite, array $fpmOnceRuns, array $fpmHotRuns): array
+	{
+		$scenarios = [];
+		if (($cliRead['read'] ?? []) !== []) {
+			$scenarios[] = $this->scenario('cli_read', 'CLI repeated read', null, $cliRead['read'], 'median_us');
+		}
+		if (($cliWrite['write'] ?? []) !== []) {
+			$scenarios[] = $this->scenario('cli_store', 'CLI store', null, $cliWrite['write'], 'median_us');
+		}
+		foreach ($fpmOnceRuns as $run) {
+			$scenarios[] = $this->scenario('fpm_read_once', 'FPM one fetch/request (' . $run['label'] . ')', $run['label'], $run['data']['results'] ?? [], 'median_server_us_per_op');
+		}
+		foreach ($fpmHotRuns as $run) {
+			$scenarios[] = $this->scenario('fpm_read_hot', 'FPM hot read (' . $run['label'] . ')', $run['label'], $run['data']['results'] ?? [], 'median_server_us_per_op');
+		}
+
+		return $scenarios;
+	}
+
+	private function scenario(string $key, string $title, ?string $run, array $rows, string $metric): array
+	{
+		$groups = $this->groupRows($rows);
+		$fastest = 0;
+		foreach ($groups as $caseRows) {
+			if ($this->bestBackend($caseRows, $metric) === 'user_cache') {
+				$fastest++;
+			}
+		}
+
+		$speedups = [];
+		foreach ($this->backendOrderForRows($rows) as $backend) {
+			if ($backend === 'user_cache') {
+				continue;
+			}
+			$values = $this->speedups($rows, $metric, $backend);
+			if ($values !== []) {
+				$speedups[$backend] = ['geomean' => $this->geomean(array_values($values)), 'workloads' => count($values)];
+			}
+		}
+		uasort($speedups, static fn (array $a, array $b): int => $a['geomean'] <=> $b['geomean']);
+
+		return [
+			'key' => $key,
+			'title' => $title,
+			'run' => $run,
+			'metric' => $metric,
+			'workloads' => count($groups),
+			'user_cache_fastest' => $fastest,
+			'geomean_speedup' => $speedups,
+		];
+	}
+
+	private function cliSection(string $id, string $title, ?array $data, string $section, string $secondaryMetric, ?string $lossAnchor): string
+	{
+		if ($data === null || ($section === 'write' && ($data['write'] ?? []) === [])) {
+			return '';
+		}
+
+		$options = is_array($data['options'] ?? null) ? $data['options'] : [];
+		$operations = $options[$section === 'read' ? 'read_operations' : 'write_operations'] ?? null;
+		$intro = $section === 'read'
+			? 'A warm CLI process stores each payload once, then times <code>fetch()</code> plus a small access probe on the fetched value.'
+			: 'Times <code>store()</code> of each payload' . (isset($options['key_space']) ? ', cycling over ' . self::h($this->number((float) $options['key_space'], 0)) . ' keys' : '') . '. Slower stores are an intentional trade-off for faster reads (<a href="#store-tradeoff-note">note</a>).';
+		if ($operations !== null && isset($options['iterations'], $options['warmup'])) {
+			$intro .= ' Each run times ' . self::h($this->number((float) $operations, 0)) . ' operations × ' . self::h((string) $options['iterations']) . ' iterations after ' . self::h((string) $options['warmup']) . ' warmup iterations.';
+		}
+
+		return '<h2 id="' . self::h($id) . '">' . self::h($title) . '</h2>'
+			. '<p>' . $intro . ' Cells show the median µs per operation, with the mean below it.</p>'
+			. $this->cacheReadTable($data[$section] ?? [], 'median_us', $secondaryMetric, false, $lossAnchor, 'mean');
+	}
+
+	private function fpmSection(string $id, string $title, array $runs, bool $hot): string
+	{
+		if ($runs === []) {
+			return '';
+		}
+
+		$options = is_array($runs[0]['data']['options'] ?? null) ? $runs[0]['data']['options'] : [];
+		$intro = $hot
+			? 'Each HTTP request through nginx and php-fpm fetches the same payload ' . (isset($options['operations']) ? self::h($this->number((float) $options['operations'], 0)) . ' times' : 'repeatedly') . ', so this measures repeated fetches within one request.'
+			: 'Each HTTP request through nginx and php-fpm fetches the payload once, so every fetch is the first one in its request.';
+		if (isset($options['requests'], $options['warmup'], $options['concurrency'])) {
+			$intro .= ' Each backend serves ' . self::h((string) $options['requests']) . ' requests after ' . self::h((string) $options['warmup']) . ' warmup requests, ' . self::h((string) $options['concurrency']) . ' at a time.';
+		}
+		$html = '<h2 id="' . self::h($id) . '">' . self::h($title) . '</h2>'
+			. '<p>' . $intro . ' Time is measured inside PHP per fetch. Cells show the median µs, with the mean and interquartile range below; Workers is the number of php-fpm workers that served the requests.'
+			. (count($runs) > 1 ? ' APCu can use one serializer per server, so there is one run per APCu serializer; UserCache and Yac were measured again in each run.' : '')
+			. '</p>';
+		foreach ($runs as $run) {
+			$html .= (count($runs) > 1 ? '<h3>' . self::h($title . ' (' . $run['label'] . ')') . '</h3>' : '')
+				. $this->cacheReadTable($run['data']['results'] ?? [], 'median_server_us_per_op', 'mean_server_us_per_op', true, null, 'mean');
+		}
+
+		return $html;
 	}
 
 	private function environmentSection(?array $cliRead, array $fpmOnceRuns, array $fpmHotRuns): string
@@ -368,12 +576,12 @@ code {
 			}
 		}
 
-		$html = '<h2>Environment</h2><table><tbody>';
+		$html = '<h2 id="environment">Environment</h2><div class="table-wrap"><table><tbody>';
 		foreach ($rows as $key => $value) {
 			$html .= '<tr><th>' . self::h($key) . '</th><td><code>' . self::h($value) . '</code></td></tr>';
 		}
 
-		return $html . '</tbody></table>';
+		return $html . '</tbody></table></div>';
 	}
 
 	private function relatedReports(): string
@@ -385,56 +593,76 @@ code {
 		return '<p class="note">Related report: <a href="' . self::h($this->relativeHref($this->persistencePath)) . '">FrankenPHP persistence comparison</a></p>';
 	}
 
-	private function headToHeadSection(string $backend, ?array $cliRead, ?array $cliWrite, array $fpmOnceRuns, array $fpmHotRuns, array $bulkRuns): string
+	private function headToHead(string $backend, ?array $cliRead, ?array $cliWrite, array $fpmOnceRuns, array $fpmHotRuns): array
 	{
 		$sections = [
-			'CLI repeated read' => $this->speedups($cliRead['read'] ?? [], 'median_us', $backend),
-			'FPM one fetch/request' => $this->fpmSpeedups($fpmOnceRuns, $backend),
-			'FPM hot read' => $this->fpmSpeedups($fpmHotRuns, $backend),
-			'CLI store' => $this->speedups($cliWrite['write'] ?? [], 'median_us', $backend),
+			'cli_read' => ['CLI repeated read', $this->speedups($cliRead['read'] ?? [], 'median_us', $backend)],
+			'fpm_read_once' => ['FPM one fetch/request', $this->fpmSpeedups($fpmOnceRuns, $backend)],
+			'fpm_read_hot' => ['FPM hot read', $this->fpmSpeedups($fpmHotRuns, $backend)],
+			'cli_store' => ['CLI store', $this->speedups($cliWrite['write'] ?? [], 'median_us', $backend)],
 		];
-		$sections = array_filter($sections, static fn (array $speedups): bool => $speedups !== []);
+
+		$summary = [];
+		foreach ($sections as $key => [$title, $speedups]) {
+			if ($speedups === []) {
+				continue;
+			}
+			$lowest = array_keys($speedups, min($speedups), true)[0];
+			$highest = array_keys($speedups, max($speedups), true)[0];
+			$summary[$key] = [
+				'title' => $title,
+				'workloads' => count($speedups),
+				'user_cache_faster' => count(array_filter($speedups, static fn (float $speedup): bool => $speedup > 1.0)),
+				'geomean_speedup' => $this->geomean(array_values($speedups)),
+				'lowest' => ['workload' => (string) $lowest, 'speedup' => $speedups[$lowest]],
+				'highest' => ['workload' => (string) $highest, 'speedup' => $speedups[$highest]],
+				'speedups' => $speedups,
+			];
+		}
+
+		return $summary;
+	}
+
+	private function headToHeadSection(string $backend, array $summary, array $bulkRuns): string
+	{
 		$bulk = $this->bulkHeadToHeadRows($bulkRuns, $backend);
-		if ($sections === [] && $bulk === '') {
+		if ($summary === [] && $bulk === '') {
 			return '';
 		}
 
 		$label = $this->backendLabel($backend);
 		$html = '<h2 id="summary-' . self::h(str_replace('_', '-', $backend)) . '">UserCache vs ' . self::h($label) . '</h2>'
-			. '<p>Speedup is the ' . self::h($label) . ' median divided by the UserCache median from the same measurement session; above 1.00x UserCache is faster. FPM rows pair UserCache with the run that used the same APCu serializer. The geometric mean weighs every workload equally.</p>';
-		if ($sections !== []) {
+			. '<p>Speedup is the ' . self::h($label) . ' median divided by the UserCache median from the same measurement session; above 1.00x UserCache is faster. FPM rows pair UserCache with the run that used the same APCu serializer. The geometric mean weighs every workload equally; Lowest and Highest name the workloads with the smallest and largest speedup.</p>';
+		if ($summary !== []) {
 			$html .= '<table><thead><tr><th>Section</th><th class="num">Workloads</th><th class="num">UserCache faster</th><th class="num">Geomean speedup</th><th class="num">Lowest</th><th class="num">Highest</th></tr></thead><tbody>';
-			foreach ($sections as $title => $speedups) {
-				$faster = count(array_filter($speedups, static fn (float $speedup): bool => $speedup > 1.0));
-				$lowest = array_keys($speedups, min($speedups), true)[0];
-				$highest = array_keys($speedups, max($speedups), true)[0];
-				$note = $title === 'CLI store' ? '<a class="note-link" href="#store-tradeoff-note">store trade-off note</a>' : '';
-				$html .= '<tr><td>' . self::h($title) . $note . '</td>'
-					. '<td class="num">' . count($speedups) . '</td>'
-					. '<td class="num">' . $faster . '/' . count($speedups) . '</td>'
-					. $this->speedupCell($this->geomean($speedups))
-					. '<td class="num">' . self::h($this->speedup($speedups[$lowest])) . '<span class="small">' . $this->ident((string) $lowest) . '</span></td>'
-					. '<td class="num">' . self::h($this->speedup($speedups[$highest])) . '<span class="small">' . $this->ident((string) $highest) . '</span></td></tr>';
+			foreach ($summary as $key => $section) {
+				$note = $key === 'cli_store' ? '<a class="note-link" href="#store-tradeoff-note">store trade-off note</a>' : '';
+				$html .= '<tr><td>' . self::h($section['title']) . $note . '</td>'
+					. '<td class="num">' . $section['workloads'] . '</td>'
+					. '<td class="num">' . $section['user_cache_faster'] . '/' . $section['workloads'] . '</td>'
+					. $this->speedupCell($section['geomean_speedup'])
+					. '<td class="num">' . self::h($this->speedup($section['lowest']['speedup'])) . '<span class="small">' . $this->ident($section['lowest']['workload']) . '</span></td>'
+					. '<td class="num">' . self::h($this->speedup($section['highest']['speedup'])) . '<span class="small">' . $this->ident($section['highest']['workload']) . '</span></td></tr>';
 			}
 			$html .= '</tbody></table>';
 
 			$cases = [];
-			foreach ($sections as $speedups) {
-				$cases += array_fill_keys(array_keys($speedups), true);
+			foreach ($summary as $section) {
+				$cases += array_fill_keys(array_keys($section['speedups']), true);
 			}
-			$html .= '<table><thead><tr><th>Workload</th>';
-			foreach (array_keys($sections) as $title) {
-				$html .= '<th class="num">' . self::h($title) . '</th>';
+			$html .= '<h3>Speedup per workload</h3><div class="table-wrap"><table><thead><tr><th>Workload</th>';
+			foreach ($summary as $section) {
+				$html .= '<th class="num">' . self::h($section['title']) . '</th>';
 			}
 			$html .= '</tr></thead><tbody>';
 			foreach (array_keys($cases) as $case) {
 				$html .= '<tr><td>' . $this->workloadLink((string) $case) . '</td>';
-				foreach ($sections as $speedups) {
-					$html .= isset($speedups[$case]) ? $this->speedupCell($speedups[$case]) : '<td class="num"><span class="muted">n/a</span></td>';
+				foreach ($summary as $section) {
+					$html .= isset($section['speedups'][$case]) ? $this->speedupCell($section['speedups'][$case]) : '<td class="num"><span class="muted">n/a</span></td>';
 				}
 				$html .= '</tr>';
 			}
-			$html .= '</tbody></table>';
+			$html .= '</tbody></table></div>';
 		}
 
 		return $html . $bulk;
@@ -474,16 +702,13 @@ code {
 		];
 		$rows = '';
 		foreach ($bulkRuns as $bulkRun) {
-			$values = [];
-			foreach ($bulkRun['data']['rows'] ?? [] as $row) {
-				$values[(string) $row['backend']] = (float) $row['median_us_per_batch'];
-			}
-			if (!isset($values[$columns[0]], $values[$columns[2]]) || $values[$columns[0]] <= 0.0) {
+			$values = $this->bulkValues($bulkRun);
+			if (!isset($values[$columns[0]], $values[$columns[2]])) {
 				continue;
 			}
 			$rows .= '<tr><td>' . self::h((string) ($bulkRun['data']['options']['key_count'] ?? '?')) . '</td>';
 			foreach ($columns as $column) {
-				$rows .= '<td class="num">' . (isset($values[$column]) ? self::h($this->number($values[$column], 3)) . ' us' : '<span class="muted">n/a</span>') . '</td>';
+				$rows .= '<td class="num">' . (isset($values[$column]) ? self::h($this->number($values[$column], 3)) . ' µs' : '<span class="muted">n/a</span>') . '</td>';
 			}
 			$rows .= $this->speedupCell($values[$columns[2]] / $values[$columns[0]]) . '</tr>';
 		}
@@ -491,17 +716,106 @@ code {
 			return '';
 		}
 
-		$html = '<h3>Bulk read, median per batch</h3><table><thead><tr><th>Keys</th>';
+		$html = '<h3>Bulk read, median per batch</h3><p>Multi-key reads: UserCache <code>fetchMultiple()</code> against ' . self::h($this->backendLabel($backend)) . ' fetching an array of keys, with per-key loops for reference. Speedup compares the two multi-key calls.</p><div class="table-wrap"><table><thead><tr><th>Keys</th>';
 		foreach ($columns as $column) {
 			$html .= '<th class="num">' . self::h($this->backendLabel($column)) . '</th>';
 		}
 
-		return $html . '<th class="num">Speedup (array vs array)</th></tr></thead><tbody>' . $rows . '</tbody></table>';
+		return $html . '<th class="num">Speedup (array vs array)</th></tr></thead><tbody>' . $rows . '</tbody></table></div>';
 	}
 
-	private function persistenceSection(?array $data): string
+	private function bulkValues(array $bulkRun): array
 	{
-		if ($data === null) {
+		$values = [];
+		foreach ($bulkRun['data']['rows'] ?? [] as $row) {
+			if (isset($row['backend']) && is_numeric($row['median_us_per_batch'] ?? null) && (float) $row['median_us_per_batch'] > 0.0) {
+				$values[(string) $row['backend']] = (float) $row['median_us_per_batch'];
+			}
+		}
+
+		return $values;
+	}
+
+	private function bulkSummaries(array $bulkRuns): array
+	{
+		$summaries = [];
+		foreach ($bulkRuns as $bulkRun) {
+			$values = $this->bulkValues($bulkRun);
+			$userValue = $values['user_cache_fetch_multiple'] ?? null;
+			if ($userValue === null) {
+				continue;
+			}
+			$others = array_filter($values, static fn (string $backend): bool => !str_starts_with($backend, 'user_cache'), ARRAY_FILTER_USE_KEY);
+			asort($others, SORT_NUMERIC);
+			$fastestOther = array_key_first($others);
+			$rival = self::PRIMARY_RIVAL . '_fetch_multiple';
+			$summaries[] = [
+				'keys' => isset($bulkRun['data']['options']['key_count']) ? (int) $bulkRun['data']['options']['key_count'] : null,
+				'median_us_per_batch' => $values,
+				'user_cache_fastest' => $userValue <= min($values),
+				'fastest_other' => $fastestOther,
+				'speedup_vs_fastest_other' => $fastestOther !== null ? $others[$fastestOther] / $userValue : null,
+				'speedup_vs_' . $rival => isset($values[$rival]) ? $values[$rival] / $userValue : null,
+			];
+		}
+
+		return $summaries;
+	}
+
+	private function persistenceSummary(array $data): array
+	{
+		$groups = [];
+		$micro = [
+			'PHP fetch batches' => $data['micro'],
+			'Read' => array_values(array_filter($data['micro'], static fn (array $row): bool => !$row['mutate'])),
+			'Fetch and mutate' => array_values(array_filter($data['micro'], static fn (array $row): bool => (bool) $row['mutate'])),
+		];
+		foreach ($micro as $title => $rows) {
+			if ($rows !== []) {
+				$groups[] = $this->persistenceGroup($title, 'speedup', $rows, 'paired_ratio', true);
+			}
+		}
+		$operations = array_unique(array_map(static fn (array $row): int => (int) $row['operations'], $data['http']));
+		rsort($operations);
+		foreach ($operations as $ops) {
+			$rows = array_values(array_filter($data['http'], static fn (array $row): bool => (int) $row['operations'] === $ops));
+			$groups[] = $this->persistenceGroup('HTTP, ' . $ops . ($ops === 1 ? ' op' : ' ops') . '/request', 'throughput_ratio', $rows, 'paired_throughput_ratio', false);
+		}
+		$aa = array_map(static fn (array $row): float => (float) $row['paired_ratio']['median'], $data['aa']);
+
+		return [
+			'source' => $this->persistencePath !== null ? $this->sourcePath($this->persistencePath) : null,
+			'embedded_id' => self::EMBEDDED_ID,
+			'status' => $data['status'],
+			'smoke_only' => $data['smoke_only'],
+			'performance_evidence' => $data['smoke_only'] === false && $data['status'] === 'complete',
+			'measured_at' => $data['created_at'] ?? null,
+			'mode' => $data['configuration']['mode'] ?? 'worker',
+			'groups' => $groups,
+			'aa_median_range' => $aa !== [] ? [min($aa), max($aa)] : null,
+		];
+	}
+
+	private function persistenceGroup(string $title, string $metric, array $rows, string $ratioKey, bool $lowerIsBetter): array
+	{
+		$counts = ['user_cache_faster' => 0, 'within_interval' => 0, 'reference_faster' => 0];
+		$values = [];
+		foreach ($rows as $row) {
+			$counts[match ($this->persistenceWinner($row['median_ratio_ci95'] ?? null, $lowerIsBetter)) {
+				'user_cache' => 'user_cache_faster',
+				'reference' => 'reference_faster',
+				default => 'within_interval',
+			}]++;
+			$ratio = (float) $row[$ratioKey]['median'];
+			$values[] = $lowerIsBetter ? 1.0 / $ratio : $ratio;
+		}
+
+		return ['title' => $title, 'metric' => $metric, 'cases' => count($rows)] + $counts + ['geomean' => $this->geomean($values)];
+	}
+
+	private function persistenceSection(?array $data, ?array $summary): string
+	{
+		if ($data === null || $summary === null) {
 			return '';
 		}
 
@@ -522,54 +836,30 @@ code {
 		];
 
 		$html = '<h2 id="summary-frankenphp">UserCache vs FrankenPHP zval.h reference</h2>';
-		if ($data['smoke_only'] !== false || $data['status'] !== 'complete') {
+		if (!$summary['performance_evidence']) {
 			$html .= '<p class="note warn">This persistence result is ' . ($data['smoke_only'] !== false ? 'a smoke run' : 'incomplete') . ' and is not performance evidence.</p>';
 		}
-		$html .= '<p>PHP fetch batches compare UserCache with a reference cache built on the official FrankenPHP zval.h helpers in persistent worker threads. Micro ratios are UserCache time divided by reference time (below 1.00x UserCache is faster); HTTP ratios are UserCache throughput divided by reference throughput (above 1.00x UserCache is faster). Each ratio is the median of matched pairs; a cell is colored only when its bootstrap 95% interval excludes 1.00x.'
+		$html .= '<p>UserCache compared with a reference cache built on the official FrankenPHP zval.h helpers, running in the same persistent FrankenPHP worker threads. PHP fetch batches show the <strong>speedup</strong>, reference time ÷ UserCache time; HTTP rows show the <strong>throughput ratio</strong>, UserCache ÷ reference. Above 1.00x UserCache is faster in both. Each value comes from randomized matched pairs; a case counts, and its cell is colored, only when the paired bootstrap 95% interval excludes 1.00x.'
 			. ($this->persistencePath !== null && $this->isHtml($this->persistencePath) ? ' Per-case timings, memory, A/A noise and provenance are in the <a href="' . self::h($this->relativeHref($this->persistencePath)) . '">FrankenPHP persistence report</a>.' : '')
 			. '</p><p class="note"><code>' . self::h(implode(' · ', $conditions)) . '</code></p>';
 
-		$microGroups = [
-			'All PHP fetch batches' => $data['micro'],
-			'Read' => array_filter($data['micro'], static fn (array $row): bool => !$row['mutate']),
-			'Fetch and mutate' => array_filter($data['micro'], static fn (array $row): bool => (bool) $row['mutate']),
-		];
-		$html .= '<table><thead><tr><th>Cases</th><th class="num">Count</th><th class="num">UserCache faster</th><th class="num">Inconclusive</th><th class="num">Reference faster</th><th class="num">Geomean UserCache / reference</th></tr></thead><tbody>';
-		foreach ($microGroups as $title => $rows) {
-			$html .= $this->persistenceSummaryRow($title, $rows, 'paired_ratio', true);
+		$html .= '<table><thead><tr><th>Cases</th><th class="num">Count</th><th class="num">UserCache faster</th><th class="num">Within interval</th><th class="num">Reference faster</th><th class="num">Geomean speedup</th></tr></thead><tbody>';
+		foreach ($summary['groups'] as $group) {
+			$html .= '<tr><td>' . self::h($group['title'] . ($group['metric'] === 'throughput_ratio' ? ' (throughput)' : '')) . '</td>'
+				. '<td class="num">' . $group['cases'] . '</td>'
+				. '<td class="num">' . $group['user_cache_faster'] . '</td>'
+				. '<td class="num">' . $group['within_interval'] . '</td>'
+				. '<td class="num">' . $group['reference_faster'] . '</td>'
+				. '<td class="num' . ($group['geomean'] > 1.0 ? ' winner-cell' : '') . '">' . self::h($this->number($group['geomean'], 3)) . 'x</td></tr>';
 		}
-		$html .= $this->persistenceSummaryRow('HTTP worker scaling (throughput)', $data['http'], 'paired_throughput_ratio', false);
 		$html .= '</tbody></table>';
 		if ($aaRatios !== []) {
-			$noisy = array_filter($aaRatios, static fn (float $ratio): bool => abs($ratio - 1.0) > 0.02);
-			$html .= '<p>A/A (the reference compared with itself) medians range from ' . self::h($this->number(min($aaRatios), 3) . 'x to ' . $this->number(max($aaRatios), 3) . 'x')
-				. ($noisy !== [] ? '; cases marked † exceed ±2% and their ratios carry that much noise.' : '.') . '</p>';
+			$noisy = array_filter($aaRatios, static fn (float $ratio): bool => abs($ratio - 1.0) > self::AA_NOISE_LIMIT);
+			$html .= '<p>A/A runs (the reference measured against itself) show the noise floor: their medians range from ' . self::h($this->number(min($aaRatios), 3) . 'x to ' . $this->number(max($aaRatios), 3) . 'x')
+				. ($noisy !== [] ? '. Cases marked † have A/A noise above ±2%, so differences of that size are not meaningful there.' : '.') . '</p>';
 		}
 
 		return $html . $this->persistenceMicroMatrix($data['micro'], $aaRatios, is_array($config['payloads'] ?? null) ? $config['payloads'] : []) . $this->persistenceHttpMatrix($data['http']);
-	}
-
-	private function persistenceSummaryRow(string $title, array $rows, string $ratioKey, bool $lowerIsBetter): string
-	{
-		if ($rows === []) {
-			return '';
-		}
-
-		$counts = ['user_cache' => 0, 'inconclusive' => 0, 'reference' => 0];
-		$ratios = [];
-		foreach ($rows as $row) {
-			$ratios[] = (float) $row[$ratioKey]['median'];
-			$counts[$this->persistenceWinner($row['median_ratio_ci95'] ?? null, $lowerIsBetter)]++;
-		}
-		$geomean = $this->geomean($ratios);
-		$better = $lowerIsBetter ? $geomean < 1.0 : $geomean > 1.0;
-
-		return '<tr><td>' . self::h($title) . '</td>'
-			. '<td class="num">' . count($rows) . '</td>'
-			. '<td class="num">' . $counts['user_cache'] . '</td>'
-			. '<td class="num">' . $counts['inconclusive'] . '</td>'
-			. '<td class="num">' . $counts['reference'] . '</td>'
-			. '<td class="num' . ($better ? ' winner-cell' : '') . '">' . self::h($this->number($geomean, 3)) . 'x</td></tr>';
 	}
 
 	private function persistenceWinner(?array $interval, bool $lowerIsBetter): string
@@ -589,6 +879,10 @@ code {
 
 	private function persistenceMicroMatrix(array $rows, array $aaRatios, array $payloadOrder): string
 	{
+		if ($rows === []) {
+			return '';
+		}
+
 		$shapes = [];
 		$payloads = array_fill_keys(array_map('strval', $payloadOrder), []);
 		foreach ($rows as $row) {
@@ -599,13 +893,13 @@ code {
 		$payloads = array_filter($payloads, static fn (array $cells): bool => $cells !== []);
 		uasort($shapes, static fn (array $a, array $b): int => $a <=> $b);
 
-		$html = '<h3>PHP fetch batches, UserCache / reference time</h3><table><thead><tr><th>Payload</th>';
+		$html = '<h3>PHP fetch batches, speedup (reference time ÷ UserCache time)</h3><div class="table-wrap"><table><thead><tr><th>Payload</th>';
 		foreach ($shapes as $shape) {
 			$html .= '<th class="num">' . self::h($this->number($shape[0], 0) . ($shape[0] === 1 ? ' key' : ' keys') . ', ' . ($shape[1] === 0 ? 'warm' : 'cold') . ', ' . ($shape[2] === 1 ? 'mutate' : 'read') . ($shape[3] > 0 ? ', TTL ' . $shape[3] : '')) . '</th>';
 		}
 		$html .= '</tr></thead><tbody>';
 		foreach ($payloads as $payload => $cells) {
-			$html .= '<tr><td><code>' . self::h($payload) . '</code></td>';
+			$html .= '<tr><td><code>' . self::h((string) $payload) . '</code></td>';
 			foreach (array_keys($shapes) as $shapeKey) {
 				if (!isset($cells[$shapeKey])) {
 					$html .= '<td class="num"><span class="muted">-</span></td>';
@@ -613,12 +907,12 @@ code {
 				}
 				$row = $cells[$shapeKey];
 				$noise = $aaRatios[$this->persistenceCaseKey($row)] ?? null;
-				$html .= $this->persistenceRatioCell($row['paired_ratio']['median'], $row['median_ratio_ci95'] ?? null, true, $noise !== null && abs($noise - 1.0) > 0.02);
+				$html .= $this->persistenceRatioCell($row['paired_ratio']['median'], $row['median_ratio_ci95'] ?? null, true, $noise !== null && abs($noise - 1.0) > self::AA_NOISE_LIMIT);
 			}
 			$html .= '</tr>';
 		}
 
-		return $html . '</tbody></table>';
+		return $html . '</tbody></table></div>';
 	}
 
 	private function persistenceHttpMatrix(array $rows): string
@@ -634,11 +928,11 @@ code {
 			$shapes[implode('|', $shape)] = $shape;
 			$kinds[(string) $row['kind'] . ' / ' . ($row['mixed'] ? '99% read + 1% store' : 'read')][implode('|', $shape)] = $row;
 		}
-		uasort($shapes, static fn (array $a, array $b): int => $a <=> $b);
+		uasort($shapes, static fn (array $a, array $b): int => [-$a[1], $a[0]] <=> [-$b[1], $b[0]]);
 
-		$html = '<h3>HTTP worker scaling, UserCache / reference throughput</h3>'
-			. '<p>The Go HTTP client and FrankenPHP workers share the pinned CPU set, so intervals widen as workers grow.</p>'
-			. '<table><thead><tr><th>Fixture / mix</th>';
+		$html = '<h3>HTTP worker scaling, throughput ratio (UserCache ÷ reference)</h3>'
+			. '<p>The Go HTTP client and FrankenPHP workers share the pinned CPU set, so intervals widen as workers grow. With one operation per request, the cache call is a small part of each request.</p>'
+			. '<div class="table-wrap"><table><thead><tr><th>Fixture / mix</th>';
 		foreach ($shapes as $shape) {
 			$html .= '<th class="num">' . self::h($shape[0] . ($shape[0] === 1 ? ' worker' : ' workers') . ', ' . $shape[1] . ($shape[1] === 1 ? ' op/request' : ' ops/request')) . '</th>';
 		}
@@ -653,7 +947,7 @@ code {
 			$html .= '</tr>';
 		}
 
-		return $html . '</tbody></table>';
+		return $html . '</tbody></table></div>';
 	}
 
 	private function persistenceRatioCell(float|int $ratio, ?array $interval, bool $lowerIsBetter, bool $noisy): string
@@ -663,11 +957,14 @@ code {
 			'reference' => ' slower-cell',
 			default => '',
 		};
-		$range = $interval !== null && count($interval) === 2
-			? '<span class="small">' . self::h($this->number((float) $interval[0], 3) . '–' . $this->number((float) $interval[1], 3)) . '</span>'
-			: '';
+		$value = $lowerIsBetter ? 1.0 / (float) $ratio : (float) $ratio;
+		$range = '';
+		if ($interval !== null && count($interval) === 2) {
+			[$low, $high] = $lowerIsBetter ? [1.0 / (float) $interval[1], 1.0 / (float) $interval[0]] : [(float) $interval[0], (float) $interval[1]];
+			$range = '<span class="small">' . self::h($this->number($low, 3) . '–' . $this->number($high, 3)) . '</span>';
+		}
 
-		return '<td class="num' . $class . '">' . self::h($this->number((float) $ratio, 3) . 'x' . ($noisy ? ' †' : '')) . $range . '</td>';
+		return '<td class="num' . $class . '">' . self::h($this->number($value, 3) . 'x' . ($noisy ? ' †' : '')) . $range . '</td>';
 	}
 
 	private function persistenceCaseKey(array $row): string
@@ -682,90 +979,15 @@ code {
 		return '<td class="num' . $class . '">' . self::h($this->speedup($speedup)) . '</td>';
 	}
 
-	private function winnerCard(string $title, array $rows, string $metric): string
-	{
-		$groups = $this->groupRows($rows);
-		$total = count($groups);
-		$userWins = 0;
-		foreach ($groups as $caseRows) {
-			$best = $this->bestBackend($caseRows, $metric);
-			if ($best === 'user_cache') {
-				$userWins++;
-			}
-		}
-
-		return '<div class="card">' . self::h($title)
-			. '<strong>' . self::h((string) $userWins) . '/' . self::h((string) $total) . ' UserCache wins</strong>'
-			. $this->backendRatioList($groups, $rows, $metric)
-			. '</div>';
-	}
-
-	private function backendRatioList(array $groups, array $rows, string $metric): string
-	{
-		$ratios = [
-			'user_cache' => [
-				'ratio' => 1.0,
-				'count' => count(array_filter($groups, static fn (array $caseRows): bool => isset($caseRows['user_cache'][$metric]))),
-			],
-		];
-
-		foreach ($this->backendOrderForRows($rows) as $backendName) {
-			if ($backendName === 'user_cache') {
-				continue;
-			}
-
-			$values = [];
-			foreach ($groups as $caseRows) {
-				if (!isset($caseRows['user_cache'][$metric], $caseRows[$backendName][$metric])) {
-					continue;
-				}
-
-				$userValue = (float) $caseRows['user_cache'][$metric];
-				$backendValue = (float) $caseRows[$backendName][$metric];
-				if ($userValue > 0.0 && $backendValue > 0.0) {
-					$values[] = $userValue / $backendValue;
-				}
-			}
-
-			if ($values !== []) {
-				$ratios[$backendName] = [
-					'ratio' => $this->median($values),
-					'count' => count($values),
-				];
-			}
-		}
-
-		$userRatio = ['user_cache' => $ratios['user_cache']];
-		unset($ratios['user_cache']);
-		uksort($ratios, function (string $a, string $b) use ($ratios): int {
-			$ratioCompare = $ratios[$b]['ratio'] <=> $ratios[$a]['ratio'];
-			if ($ratioCompare !== 0) {
-				return $ratioCompare;
-			}
-
-			return $this->backendLabel($a) <=> $this->backendLabel($b);
-		});
-
-		$html = '<dl class="ratio-list">';
-		foreach ($userRatio + $ratios as $backendName => $ratio) {
-			$count = (int) $ratio['count'];
-			$countSuffix = $count > 0 && $count !== count($groups) ? ' / ' . $count . ' cases' : '';
-			$html .= '<dt>' . self::h($this->backendLabel($backendName)) . '</dt>'
-				. '<dd>' . self::h($this->number((float) $ratio['ratio'], 2) . 'x' . $countSuffix) . '</dd>';
-		}
-
-		return $html . '</dl>';
-	}
-
-	private function cacheReadTable(string $title, array $rows, string $metric, string $secondaryMetric, bool $showWorkers = false, ?string $apcuLossAnchor = null, string $secondaryLabel = 'median'): string
+	private function cacheReadTable(array $rows, string $metric, string $secondaryMetric, bool $showWorkers = false, ?string $apcuLossAnchor = null, string $secondaryLabel = 'median'): string
 	{
 		$groups = $this->groupRows($rows);
 		if ($groups === []) {
-			return '<h2>' . self::h($title) . '</h2><p class="note">No rows measured.</p>';
+			return '<p class="note">No rows measured.</p>';
 		}
 
 		$backendNames = $this->backendOrderForRows($rows);
-		$html = '<h2>' . self::h($title) . '</h2><table><thead><tr><th>Workload</th>';
+		$html = '<div class="table-wrap"><table><thead><tr><th>Workload</th>';
 		foreach ($backendNames as $backendName) {
 			$html .= '<th class="num">' . self::h($this->backendLabel($backendName)) . '</th>';
 		}
@@ -780,7 +1002,7 @@ code {
 			$noteLink = $apcuLossAnchor !== null && $bestBackend !== null && $bestBackend !== 'user_cache'
 				? '<a class="note-link" href="#' . self::h($apcuLossAnchor) . '">store trade-off note</a>'
 				: '';
-			$html .= '<tr><td>' . $this->workloadLink($case) . $noteLink . '</td>';
+			$html .= '<tr><td>' . $this->workloadLink((string) $case) . $noteLink . '</td>';
 			foreach ($backendNames as $backendName) {
 				$html .= $this->metricCell($caseRows[$backendName] ?? null, $metric, $secondaryMetric, $secondaryLabel, isset($caseRows[$backendName][$metric]) && $bestValue !== null && (float) $caseRows[$backendName][$metric] === $bestValue);
 			}
@@ -789,7 +1011,7 @@ code {
 				. '</tr>';
 		}
 
-		return $html . '</tbody></table>';
+		return $html . '</tbody></table></div>';
 	}
 
 	private function metricCell(?array $row, string $metric, string $secondaryMetric, string $secondaryLabel, bool $winner): string
@@ -804,7 +1026,7 @@ code {
 			? 'p25-p75 ' . $this->number((float) $row['p25_server_us_per_op'], 3) . '-' . $this->number((float) $row['p75_server_us_per_op'], 3)
 			: null;
 
-		return '<td class="num' . ($winner ? ' winner-cell' : '') . '"><span' . $class . '>' . self::h($this->number((float) $row[$metric], 3)) . ' us</span>'
+		return '<td class="num' . ($winner ? ' winner-cell' : '') . '"><span' . $class . '>' . self::h($this->number((float) $row[$metric], 3)) . ' µs</span>'
 			. ($secondary !== null ? '<span class="small">' . self::h($secondaryLabel . ' ' . $this->number($secondary, 3)) . '</span>' : '')
 			. ($interquartile !== null ? '<span class="small">' . self::h($interquartile) . '</span>' : '')
 			. '</td>';
@@ -817,7 +1039,9 @@ code {
 		}
 
 		$cliRows = $cliRead !== null ? $this->groupRows($cliRead['read'] ?? []) : [];
-		$html = '<h2>Resident Payload Probe</h2><table><thead><tr><th>Workload</th><th class="num">Resident direct access</th><th class="num">UserCache fetch + access</th><th class="num">Estimated fetch overhead</th><th class="num">Resident / UserCache</th></tr></thead><tbody>';
+		$html = '<h2 id="resident">Resident Payload Probe</h2>'
+			. '<p>How close a UserCache fetch gets to data that is already in the request. Resident direct access runs only the access probe on a payload that already exists in the request; UserCache fetch + access is the CLI repeated read time. The difference estimates what the fetch itself costs (<a href="#resident-baseline-note">note</a>).</p>'
+			. '<div class="table-wrap"><table><thead><tr><th>Workload</th><th class="num">Resident direct access</th><th class="num">UserCache fetch + access</th><th class="num">Estimated fetch overhead</th><th class="num">Resident / UserCache</th></tr></thead><tbody>';
 		foreach (($resident['rows'] ?? []) as $row) {
 			$case = (string) $row['case'];
 			$residentUs = (float) $row['median_us'];
@@ -828,82 +1052,142 @@ code {
 				? '<a class="note-link" href="#resident-baseline-note">resident baseline note</a>'
 				: '';
 			$html .= '<tr><td>' . $this->workloadLink($case) . $noteLink . '</td>'
-				. '<td class="num">' . self::h($this->number($residentUs, 3)) . ' us</td>'
-				. '<td class="num">' . ($userUs !== null ? self::h($this->number($userUs, 3) . ' us') : '<span class="muted">n/a</span>') . '</td>'
-				. '<td class="num">' . ($overhead !== null ? self::h($this->number($overhead, 3) . ' us') : '<span class="muted">n/a</span>') . '</td>'
+				. '<td class="num">' . self::h($this->number($residentUs, 3)) . ' µs</td>'
+				. '<td class="num">' . ($userUs !== null ? self::h($this->number($userUs, 3) . ' µs') : '<span class="muted">n/a</span>') . '</td>'
+				. '<td class="num">' . ($overhead !== null ? self::h($this->number($overhead, 3) . ' µs') : '<span class="muted">n/a</span>') . '</td>'
 				. '<td class="num">' . ($ratio !== null ? self::h($this->number($ratio, 2) . 'x') : '<span class="muted">n/a</span>') . '</td></tr>';
 		}
 
-		return $html . '</tbody></table>';
-	}
-
-	private function fpmTables(string $title, array $runs): string
-	{
-		$html = '';
-		foreach ($runs as $run) {
-			$html .= $this->cacheReadTable(
-				$title . ' (' . $run['label'] . ')',
-				$run['data']['results'] ?? [],
-				'median_server_us_per_op',
-				'mean_server_us_per_op',
-				true,
-				null,
-				'mean'
-			);
-		}
-
-		return $html;
+		return $html . '</tbody></table></div>';
 	}
 
 	private function bulkTables(array $bulkRuns): string
 	{
-		$html = '';
+		if ($bulkRuns === []) {
+			return '';
+		}
+
+		$html = '<h2 id="bulk-read">Bulk Read</h2><p>Each run primes the key set, then times fetching all keys as one batch: a multi-key call (UserCache <code>fetchMultiple()</code>, APCu <code>apcu_fetch(array)</code>, Yac <code>get(array)</code>) and a per-key loop. Times are µs per batch; the fastest median is green.</p>';
 		foreach ($bulkRuns as $bulkRun) {
 			$data = $bulkRun['data'];
 			$keyCount = (string) ($data['options']['key_count'] ?? '?');
-			$html .= '<h2><a class="workload-link" href="#' . self::h($this->bulkWorkloadId($keyCount)) . '">Bulk Read: ' . self::h($keyCount) . ' Keys</a></h2><table class="bulk-table"><thead><tr><th>Backend</th><th class="num">Median/batch</th><th class="num">Mean/batch</th><th class="num">Mean/key</th></tr></thead><tbody>';
+			$html .= '<h3><a class="workload-link" href="#' . self::h($this->bulkWorkloadId($keyCount)) . '">Bulk Read: ' . self::h($keyCount) . ' Keys</a></h3><div class="table-wrap"><table class="bulk-table"><thead><tr><th>Backend</th><th class="num">Median/batch</th><th class="num">Mean/batch</th><th class="num">Mean/key</th></tr></thead><tbody>';
 			$rows = $data['rows'] ?? [];
 			$values = UcBenchComparison::metricValues($rows, 'median_us_per_batch');
 			foreach ($rows as $row) {
 				$winner = $values !== [] && (float) $row['median_us_per_batch'] === reset($values);
 				$html .= '<tr><td><code>' . $this->ident((string) $row['backend']) . '</code><span class="small">' . self::h($this->backendLabel((string) $row['backend'])) . '</span></td>'
-					. '<td class="num' . ($winner ? ' winner winner-cell' : '') . '">' . self::h($this->number((float) $row['median_us_per_batch'], 3)) . ' us</td>'
-					. '<td class="num">' . self::h($this->number((float) $row['mean_us_per_batch'], 3)) . ' us</td>'
-					. '<td class="num">' . self::h($this->number((float) $row['mean_us_per_key'], 3)) . ' us</td></tr>';
+					. '<td class="num' . ($winner ? ' winner winner-cell' : '') . '">' . self::h($this->number((float) $row['median_us_per_batch'], 3)) . ' µs</td>'
+					. '<td class="num">' . self::h($this->number((float) $row['mean_us_per_batch'], 3)) . ' µs</td>'
+					. '<td class="num">' . self::h($this->number((float) $row['mean_us_per_key'], 3)) . ' µs</td></tr>';
 			}
-			$html .= '</tbody></table>';
+			$html .= '</tbody></table></div>';
 		}
 
 		return $html;
 	}
 
-	private function artifactTable(): string
+	private function dataSection(?array $cliRead, array $fpmOnceRuns, array $fpmHotRuns, array $bulkRuns): string
 	{
-		$paths = [
-			'CLI repeated read JSON' => $this->cliReadPath,
-			'CLI write JSON' => $this->cliWritePath,
-			'Resident probe JSON' => $this->residentPath,
+		$sources = [
+			['results.cli_read', 'CLI repeated read', $this->cliReadPath],
+			['results.cli_write', 'CLI store', $this->cliWritePath],
+			['results.resident', 'Resident payload probe', $this->residentPath],
 		];
-		foreach ($this->fpmOncePaths as $index => $path) {
-			$paths['FPM one fetch/request JSON #' . ($index + 1)] = $path;
+		foreach ($fpmOnceRuns as $index => $run) {
+			$sources[] = ['results.fpm_read_once[' . $index . ']', 'FPM one fetch/request (' . $run['label'] . ')', $run['path']];
 		}
-		foreach ($this->fpmHotPaths as $index => $path) {
-			$paths['FPM hot read JSON #' . ($index + 1)] = $path;
+		foreach ($fpmHotRuns as $index => $run) {
+			$sources[] = ['results.fpm_read_hot[' . $index . ']', 'FPM hot read (' . $run['label'] . ')', $run['path']];
 		}
-		foreach ($this->bulkPaths as $index => $path) {
-			$paths['Bulk read JSON #' . ($index + 1)] = $path;
+		foreach ($bulkRuns as $index => $run) {
+			$sources[] = ['results.bulk_read[' . $index . ']', 'Bulk read: ' . (string) ($run['data']['options']['key_count'] ?? '?') . ' keys', $run['path']];
 		}
-		$paths['FrankenPHP persistence result'] = $this->persistencePath;
+		$sources[] = ['summary.frankenphp', 'FrankenPHP persistence summary (the full aggregate is embedded in that report)', $this->persistencePath];
 
-		$html = '<h2>Artifacts</h2><table><thead><tr><th>Artifact</th><th>Path</th></tr></thead><tbody>';
-		foreach ($paths as $label => $path) {
+		$html = '<h2 id="data">Data</h2>'
+			. '<p>The numbers on this page are embedded in it as JSON, in <code>&lt;script id="' . self::EMBEDDED_ID . '" type="application/json"&gt;</code> (schema <code>' . self::REPORT_SCHEMA . '</code>, version ' . self::REPORT_SCHEMA_VERSION . '). <code>summary</code> holds the values behind the cards and summary tables; <code>results</code> holds each input file below, unchanged. When <code>results.cli_write</code> is null, the store rows are in <code>results.cli_read.data.write</code>. Source paths are relative to the benchmark harness repository.</p>'
+			. '<p class="note"><code>JSON.parse(document.getElementById(\'' . self::EMBEDDED_ID . '\').textContent)</code></p>'
+			. '<div class="table-wrap"><table><thead><tr><th>JSON key</th><th>Input</th><th>Source file</th></tr></thead><tbody>';
+		foreach ($sources as [$key, $label, $path]) {
 			if ($path === null) {
 				continue;
 			}
-			$html .= '<tr><td>' . self::h($label) . '</td><td><code>' . self::h($path) . '</code></td></tr>';
+			$html .= '<tr><td><code>' . self::h($key) . '</code></td><td>' . self::h($label) . '</td><td><code>' . self::h($this->sourcePath($path)) . '</code></td></tr>';
 		}
 
-		return $html . '</tbody></table>';
+		return $html . '</tbody></table></div>';
+	}
+
+	private function embeddedData(string $generatedAt, ?string $aggregation, array $scenarios, array $headToHead, array $bulk, ?array $persistenceSummary, ?array $cliRead, ?array $cliWrite, ?array $resident, array $fpmOnceRuns, array $fpmHotRuns, array $bulkRuns): array
+	{
+		$backends = [];
+		foreach ($scenarios as $scenario) {
+			foreach (array_merge(['user_cache'], array_keys($scenario['geomean_speedup'])) as $backend) {
+				$backends[$backend] = $this->backendLabel($backend);
+			}
+		}
+		foreach ($bulk as $row) {
+			foreach (array_keys($row['median_us_per_batch']) as $backend) {
+				$backends[$backend] = $this->backendLabel($backend);
+			}
+		}
+		$source = fn (?string $path, ?array $data): ?array => $path !== null && $data !== null ? ['source' => $this->sourcePath($path), 'data' => $data] : null;
+		$runs = fn (array $runs): array => array_map(fn (array $run): array => ['label' => $run['label'] ?? null, 'source' => $this->sourcePath($run['path']), 'data' => $run['data']], $runs);
+
+		return [
+			'schema' => self::REPORT_SCHEMA,
+			'schema_version' => self::REPORT_SCHEMA_VERSION,
+			'generated_at' => $generatedAt,
+			'aggregation' => $aggregation,
+			'cpu_affinity' => $this->cpus,
+			'units' => ['time' => 'microseconds per operation; bulk read per batch', 'memory' => 'bytes'],
+			'conventions' => [
+				'speedup' => 'other backend median time / UserCache median time; above 1 means UserCache is faster',
+				'user_cache_fastest' => 'workloads where UserCache has the lowest median time of all measured backends',
+				'geomean_speedup' => 'geometric mean of per-workload speedups, every workload weighted equally',
+				'frankenphp_speedup' => 'reference time / UserCache time, the reciprocal of the median paired time ratio in the FrankenPHP report; above 1 means UserCache is faster',
+				'frankenphp_throughput_ratio' => 'UserCache throughput / reference throughput, the median paired ratio; above 1 means UserCache is faster',
+				'frankenphp_counts' => 'a FrankenPHP case counts as faster only when its paired bootstrap 95% interval excludes 1',
+			],
+			'backends' => (object) $backends,
+			'summary' => [
+				'scenarios' => array_map(static fn (array $scenario): array => ['geomean_speedup' => (object) $scenario['geomean_speedup']] + $scenario, $scenarios),
+				'vs_' . self::PRIMARY_RIVAL => array_map(static fn (array $section): array => ['speedups' => (object) $section['speedups']] + $section, $headToHead),
+				'bulk_read' => array_map(static fn (array $row): array => ['median_us_per_batch' => (object) $row['median_us_per_batch']] + $row, $bulk),
+				'frankenphp' => $persistenceSummary,
+			],
+			'results' => [
+				'cli_read' => $source($this->cliReadPath, $cliRead),
+				'cli_write' => $source($this->cliWritePath, $cliWrite),
+				'resident' => $source($this->residentPath, $resident),
+				'fpm_read_once' => $runs($fpmOnceRuns),
+				'fpm_read_hot' => $runs($fpmHotRuns),
+				'bulk_read' => $runs($bulkRuns),
+			],
+		];
+	}
+
+	private function encodeEmbedded(array $data): string
+	{
+		/* JSON_HEX_TAG keeps '</script>' inside a label from ending the element; JSON decoding restores it. */
+		return json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR);
+	}
+
+	private function aggregation(?array ...$inputs): ?string
+	{
+		foreach ($inputs as $input) {
+			if ($input === null) {
+				continue;
+			}
+			foreach (array_is_list($input) ? array_column($input, 'data') : [$input] as $data) {
+				if (isset($data['aggregation']) && is_string($data['aggregation'])) {
+					return $data['aggregation'];
+				}
+			}
+		}
+
+		return null;
 	}
 
 	private function workloadsSection(?array $cliRead, ?array $cliWrite, ?array $resident, array $fpmOnceRuns, array $fpmHotRuns, array $bulkRuns): string
@@ -932,9 +1216,9 @@ code {
 			return '';
 		}
 
-		$html = '<h2>Workloads</h2>'
-			. '<p class="note">Click a workload name in the result tables to jump to its description. CLI repeated read stores the payload before timing, then measures only fetch() plus the access probe. CLI store repeatedly stores the payload over the configured key space. Resident direct access runs only the access probe against an already-resident payload. FPM rows run the same fetch path through nginx/php-fpm workers. Bulk read primes multiple keys, then measures fetching the whole key set.</p>'
-			. '<table><thead><tr><th>Workload</th><th>What It Measures</th><th>Measured In</th></tr></thead><tbody>';
+		$html = '<h2 id="workloads">Workloads</h2>'
+			. '<p>What each workload stores and reads. Workload names in the result tables link here.</p>'
+			. '<div class="table-wrap"><table><thead><tr><th>Workload</th><th>What It Measures</th><th>Measured In</th></tr></thead><tbody>';
 
 		foreach ($workloads as $case => $workload) {
 			$label = $workload['label'] !== null ? '<span class="small">' . self::h($workload['label']) . '</span>' : '';
@@ -943,7 +1227,7 @@ code {
 			$mutation = $mutates === null ? '' : '<span class="small">Mutates fetched copy: ' . ($mutates ? 'yes' : 'no') . '</span>';
 			$sections = implode(', ', array_keys($workload['sections']));
 
-			$html .= '<tr id="' . self::h($this->workloadId($case)) . '"><td><code>' . $this->ident($case) . '</code>' . $label . '</td>'
+			$html .= '<tr id="' . self::h($this->workloadId((string) $case)) . '"><td><code>' . $this->ident((string) $case) . '</code>' . $label . '</td>'
 				. '<td>' . self::h($description) . $mutation . '</td>'
 				. '<td>' . self::h($sections) . '</td></tr>';
 		}
@@ -958,12 +1242,12 @@ code {
 				. '<td>Bulk read</td></tr>';
 		}
 
-		return $html . '</tbody></table>';
+		return $html . '</tbody></table></div>';
 	}
 
 	private function notesSection(): string
 	{
-		return '<h2>Notes</h2>'
+		return '<h2 id="notes">Notes</h2>'
 			. '<h3 id="resident-baseline-note">Already-resident data is a baseline</h3>'
 			. '<p class="note warn">The resident table does not include UserCache store time. It compares direct access to an already-resident payload with fetching a previously stored UserCache entry and running the same access probe. The difference estimates fetch and materialization overhead after the value has already been stored. The primary comparison for UserCache is against APCu/php and APCu/igbinary when reconstructing object-heavy payloads, not against literals already resident in the request.</p>'
 			. '<h3 id="store-tradeoff-note">Slower stores are an expected trade-off for faster reads</h3>'
@@ -1122,7 +1406,7 @@ code {
 				throw new RuntimeException('Unable to read persistence report: ' . $path);
 			}
 			/* The persistence report escapes '<' inside its embedded JSON, so the first closing tag ends it. */
-			if (!preg_match('#<script id="embedded-result" type="application/json">(.*?)</script>#s', $contents, $match)) {
+			if (!preg_match('#<script id="' . self::EMBEDDED_ID . '" type="application/json">(.*?)</script>#s', $contents, $match)) {
 				throw new RuntimeException('Persistence report has no embedded aggregate JSON: ' . $path);
 			}
 			$data = json_decode($match[1], true, 512, JSON_THROW_ON_ERROR);
@@ -1158,6 +1442,14 @@ code {
 		return implode('/', array_map('rawurlencode', $parts));
 	}
 
+	private function sourcePath(string $path): string
+	{
+		$root = (realpath(dirname(__DIR__)) ?: dirname(__DIR__)) . '/';
+		$resolved = realpath($path) ?: $path;
+
+		return str_starts_with($resolved, $root) ? substr($resolved, strlen($root)) : basename($resolved);
+	}
+
 	private function value(array $argv, int $offset, string $option): string
 	{
 		if (!isset($argv[$offset]) || str_starts_with($argv[$offset], '--')) {
@@ -1179,18 +1471,6 @@ code {
 		return getcwd() . '/' . $path;
 	}
 
-	private function median(array $values): float
-	{
-		sort($values, SORT_NUMERIC);
-		$count = count($values);
-		$middle = intdiv($count, 2);
-		if ($count % 2 === 1) {
-			return (float) $values[$middle];
-		}
-
-		return ((float) $values[$middle - 1] + (float) $values[$middle]) / 2.0;
-	}
-
 	private function number(float $value, int $decimals): string
 	{
 		return number_format($value, $decimals, '.', ',');
@@ -1199,6 +1479,25 @@ code {
 	private function speedup(float $value): string
 	{
 		return $this->number($value, $value >= 100.0 ? 0 : ($value >= 10.0 ? 1 : 2)) . 'x';
+	}
+
+	private function fasterText(float $speedup): string
+	{
+		return $speedup >= 1.0 ? $this->speedup($speedup) . ' faster' : $this->speedup(1.0 / $speedup) . ' slower';
+	}
+
+	private function keysLabel(?int $keys): string
+	{
+		return $keys === null ? '? keys' : $this->number((float) $keys, 0) . ($keys === 1 ? ' key' : ' keys');
+	}
+
+	private function sentenceList(array $items): string
+	{
+		if (count($items) < 2) {
+			return implode('', $items);
+		}
+
+		return implode(', ', array_slice($items, 0, -1)) . ' and ' . end($items);
 	}
 
 	private function geomean(array $values): float

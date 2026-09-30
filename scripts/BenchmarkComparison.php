@@ -35,7 +35,7 @@ final class UcBenchComparison
         return $html;
     }
 
-    public static function memoryTable(array $rows, callable $label): string
+    public static function memoryTable(array $rows, callable $label, string $id = ''): string
     {
         $groups = [];
         $backends = [];
@@ -56,14 +56,16 @@ final class UcBenchComparison
             'fetch_retained_bytes' => 'per fetch',
             'request_residual_bytes' => 'request hold',
         ];
-        $html = '<h2>Memory Usage</h2><p class="note">CLI measurements outside the timed loops. '
-            . '<strong>cache</strong>: shared-memory increase from storing one value, including its key and allocator overhead. '
-            . '<strong>first fetch</strong>: PHP heap retained while holding the first fetched value after storing in the same request. '
-            . '<strong>per fetch</strong>: additional PHP heap retained while holding one fetched value in a warm request. '
-            . '<strong>request hold</strong>: heap remaining after releasing fetched values and collecting cycles, including store-seeded state. '
-            . 'Fetch memory excludes mutation. The smallest nonnegative cache and per-fetch values are highlighted independently, including ties. '
-            . 'Yac does not expose allocator usage: cache and baseline are n/a; reserved capacity is reported separately. '
-            . 'Missing measurements are n/a.</p><table><thead><tr><th>Workload</th>';
+        $html = '<h2' . ($id !== '' ? ' id="' . self::h($id) . '"' : '') . '>Memory Usage</h2>'
+            . '<p>Memory per workload and backend, measured in CLI outside the timed loops; smaller is better. '
+            . 'The smallest nonnegative cache and per-fetch values are highlighted independently, including ties.</p>'
+            . '<div class="note"><ul>'
+            . '<li><strong>cache</strong>: shared-memory increase from storing one value, including its key and allocator overhead.</li>'
+            . '<li><strong>first fetch</strong>: PHP heap retained while holding the first fetched value after storing in the same request.</li>'
+            . '<li><strong>per fetch</strong>: additional PHP heap retained while holding one fetched value in a warm request.</li>'
+            . '<li><strong>request hold</strong>: heap remaining after releasing fetched values and collecting cycles, including store-seeded state.</li>'
+            . '<li>Fetch memory excludes mutation. Yac does not expose allocator usage: cache and baseline are n/a; reserved capacity is reported separately. Missing measurements are n/a.</li>'
+            . '</ul></div><table><thead><tr><th>Workload</th>';
         foreach ($backends as $backend => $_) {
             $html .= '<th class="num">' . self::h($label($backend)) . '</th>';
         }

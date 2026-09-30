@@ -1,11 +1,11 @@
 diff --git a/frankenphp.c b/frankenphp.c
-index 732dcfb..6a22acb 100644
+index 732dcfb..6e0e257 100644
 --- a/frankenphp.c
 +++ b/frankenphp.c
 @@ -1,4 +1,8 @@
  #include "frankenphp.h"
 +#include <ext/user_cache/php_user_cache.h>
-+#if !defined(PHP_USER_CACHE_HOST_API_VERSION) || PHP_USER_CACHE_HOST_API_VERSION != 1
++#if !defined(PHP_UCACHE_HOST_API_VERSION) || PHP_UCACHE_HOST_API_VERSION != 1
 +#error "This adapter requires user_cache host API version 1"
 +#endif
  #include <SAPI.h>
@@ -26,24 +26,60 @@ index 732dcfb..6a22acb 100644
  static THREAD_LOCAL bool is_worker_thread = false;
 +/* Reproducible user_cache integration probe, outside the upstream host. */
 +static bool uc_adapter_managed = false;
-+static THREAD_LOCAL php_user_cache_scope_token uc_adapter_scope = 0;
++static THREAD_LOCAL php_ucache_scope_token uc_adapter_scope = 0;
 +static void uc_adapter_abort(void) {
 +  if (uc_adapter_scope != 0) {
-+    php_user_cache_logical_request_end(uc_adapter_scope,
-+                                       PHP_USER_CACHE_SCOPE_ABORTED);
++    php_ucache_logical_req_end(uc_adapter_scope,
++                               PHP_UCACHE_SCOPE_ABORTED);
 +    uc_adapter_scope = 0;
 +  }
 +}
  static THREAD_LOCAL HashTable *sandboxed_env = NULL;
  /* prepared_env holds entries from php(_server)'s `env KEY VAL`, exposed to
   * getenv() and merged into $_ENV when 'E' is in variables_order. Separate from
+@@ -268,7 +282,7 @@ static pthread_once_t kill_signal_handler_installed = PTHREAD_ONCE_INIT;
+  * pthread_kill when this is false, so a sigaction failure (invalid
+  * signal number, exhausted handler slots, etc.) can't deliver the
+  * signal with its default action (process termination). */
+-static zend_atomic_bool kill_signal_handler_active;
++static atomic_bool kill_signal_handler_active;
+ static void install_kill_signal_handler(void) {
+   /* No SA_RESTART so syscalls return EINTR rather than being restarted.
+    * SA_ONSTACK guards against an accidental process-level delivery to a
+@@ -279,7 +293,7 @@ static void install_kill_signal_handler(void) {
+   sigemptyset(&sa.sa_mask);
+   sa.sa_flags = SA_ONSTACK;
+   if (sigaction(FRANKENPHP_KILL_SIGNAL, &sa, NULL) == 0) {
+-    zend_atomic_bool_store(&kill_signal_handler_active, true);
++    atomic_store(&kill_signal_handler_active, true);
+   }
+ }
+ #endif
+@@ -313,14 +327,14 @@ void frankenphp_force_kill_thread(force_kill_slot slot) {
+ 
+   /* Atomic stores first: by the time the thread wakes (signal-driven or
+    * natural) the VM sees them and bails through zend_timeout(). */
+-  zend_atomic_bool_store(slot.timed_out, true);
+-  zend_atomic_bool_store(slot.vm_interrupt, true);
++  atomic_store(slot.timed_out, true);
++  atomic_store(slot.vm_interrupt, true);
+ 
+ #ifdef FRANKENPHP_HAS_KILL_SIGNAL
+   /* ESRCH (thread already exited) / EINVAL are both benign here.
+    * Skip if sigaction() failed at install time: delivering an unhandled
+    * SIGRTMIN+3 would terminate the process. */
+-  if (zend_atomic_bool_load(&kill_signal_handler_active)) {
++  if (atomic_load(&kill_signal_handler_active)) {
+     pthread_kill(slot.tid, FRANKENPHP_KILL_SIGNAL);
+   }
+ #elif defined(PHP_WIN32)
 @@ -854,9 +868,15 @@ PHP_FUNCTION(frankenphp_handle_request) {
  
    struct go_frankenphp_worker_handle_request_start_return result =
        go_frankenphp_worker_handle_request_start(thread_index);
 +  /* Begin after Go supplied a real HTTP request, before module callbacks. */
 +  if (result.r0 && uc_adapter_managed &&
-+      php_user_cache_logical_request_begin(&uc_adapter_scope) == FAILURE) {
++      php_ucache_logical_req_begin(&uc_adapter_scope) == FAILURE) {
 +    zend_bailout();
 +  }
    if (frankenphp_worker_request_startup() == FAILURE
@@ -58,8 +94,8 @@ index 732dcfb..6a22acb 100644
    }
  
 +  if (uc_adapter_scope != 0) {
-+    if (php_user_cache_logical_request_end(uc_adapter_scope,
-+                                           PHP_USER_CACHE_SCOPE_COMPLETE) == FAILURE) {
++    if (php_ucache_logical_req_end(uc_adapter_scope,
++                                   PHP_UCACHE_SCOPE_COMPLETE) == FAILURE) {
 +      uc_adapter_abort();
 +      zend_bailout();
 +    }
@@ -109,10 +145,10 @@ index 732dcfb..6a22acb 100644
 +  const char *uc_option = getenv("UC_LIFECYCLE_OPT_IN");
 +  if (result == SUCCESS && uc_option != NULL) {
 +    uc_adapter_managed = strcmp(uc_option, "legacy") != 0;
-+    if (php_user_cache_opt_in(uc_adapter_managed
-+            ? PHP_USER_CACHE_MODE_HOST_MANAGED
-+            : PHP_USER_CACHE_MODE_REQUEST) == FAILURE ||
-+        !php_user_cache_startup_default_context_storage()) {
++    if (php_ucache_opt_in(uc_adapter_managed
++            ? PHP_UCACHE_MODE_HOST_MANAGED
++            : PHP_UCACHE_MODE_REQ) == FAILURE ||
++        !php_ucache_startup_default_ctx_storage()) {
 +      return FAILURE;
 +    }
 +  }
@@ -120,24 +156,32 @@ index 732dcfb..6a22acb 100644
  #ifndef PHP_WIN32
    if (result == SUCCESS) {
      const int signals[] = {SIGSEGV, SIGBUS, SIGFPE};
-@@ -1517,7 +1571,16 @@ static void *php_thread(void *arg) {
+@@ -1432,7 +1486,6 @@ sapi_module_struct frankenphp_sapi_module = {
+     frankenphp_register_variables, /* register server variables */
+     frankenphp_log_message,        /* Log message */
+     NULL,                          /* Get request time */
+-    NULL,                          /* Child terminate */
+ 
+     STANDARD_SAPI_MODULE_PROPERTIES};
+ 
+@@ -1517,7 +1570,16 @@ static void *php_thread(void *arg) {
  
        frankenphp_update_request_context();
  
 +      if (uc_adapter_managed &&
-+          php_user_cache_execution_prepare(is_worker_thread
-+              ? PHP_USER_CACHE_EXECUTION_PERSISTENT
-+              : PHP_USER_CACHE_EXECUTION_REQUEST, NULL) == FAILURE) {
++          php_ucache_exec_prepare(is_worker_thread
++              ? PHP_UCACHE_EXEC_PERSISTENT
++              : PHP_UCACHE_EXEC_REQ, NULL) == FAILURE) {
 +        zend_bailout();
 +      }
        if (UNEXPECTED(php_request_startup() == FAILURE)) {
 +        if (uc_adapter_managed) {
-+          php_user_cache_execution_cancel_prepare();
++          php_ucache_exec_cancel_prepare();
 +        }
          /* Request startup failed, bail out to zend_catch */
          frankenphp_log_message("Request startup failed, thread is unhealthy",
                                 LOG_ERR);
-@@ -1538,6 +1601,8 @@ static void *php_thread(void *arg) {
+@@ -1538,6 +1600,8 @@ static void *php_thread(void *arg) {
  
        /* Execute the PHP script, potential bailout to zend_catch */
        php_execute_script(&file_handle);
@@ -146,7 +190,7 @@ index 732dcfb..6a22acb 100644
  #ifndef PHP_WIN32
        if (UNEXPECTED(is_forked_child)) {
          _exit(EG(exit_status));
-@@ -1578,6 +1643,7 @@ static void *php_thread(void *arg) {
+@@ -1578,6 +1642,7 @@ static void *php_thread(void *arg) {
      }
  #endif
  
@@ -154,3 +198,18 @@ index 732dcfb..6a22acb 100644
      /* Critical failure from php_execute_script or php_request_shutdown, mark
       * the thread as unhealthy */
      thread_is_healthy = false;
+diff --git a/frankenphp.h b/frankenphp.h
+index 99ac0ab..12fb29d 100644
+--- a/frankenphp.h
++++ b/frankenphp.h
+@@ -32,8 +32,8 @@
+ #endif
+ 
+ typedef struct {
+-  zend_atomic_bool *vm_interrupt;
+-  zend_atomic_bool *timed_out;
++  atomic_bool *vm_interrupt;
++  atomic_bool *timed_out;
+ #ifdef FRANKENPHP_HAS_KILL_SIGNAL
+   pthread_t tid;
+ #elif defined(PHP_WIN32)

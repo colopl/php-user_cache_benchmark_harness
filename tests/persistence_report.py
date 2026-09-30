@@ -3,6 +3,7 @@
 import copy
 from html.parser import HTMLParser
 import json
+import re
 import os
 import signal
 import time
@@ -53,6 +54,10 @@ def http_rows():
 
 def validate_http(rows):
     return runner.validate_http(rows, kind='scalar', backend='user_cache', workers=2, operations=100, mixed=True)
+
+
+def external_links(page):
+    return [href for href in re.findall(r'href="([^"]*)"', page) if not href.startswith('#')]
 
 
 class SamplesTest(unittest.TestCase):
@@ -198,15 +203,34 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(parser.asserted_type, 'application/json')
         self.assertEqual(json.loads(parser.contents), report)
         self.assertNotIn('</script><script>alert(1)', page)
-        self.assertIn('Download embedded aggregate JSON', page)
-        self.assertIn('URL.createObjectURL', page)
-        self.assertIn('unavailable in an HTML-only publication', page)
+        self.assertNotIn('download=', page)
+        self.assertNotIn('URL.createObjectURL', page)
+        self.assertEqual(external_links(page), [report['upstream_helper']])
+
+    def test_time_ratios_are_shown_as_speedups(self):
+        report = self.report()
+        self.assertEqual(report['micro'][0]['paired_ratio']['median'], 1.1)
+        page = renderer.render(report, Path('/tmp/results/result.json'), Path('/tmp/report.html'))
+        self.assertIn('How to read this report', page)
+        self.assertIn('>0.909x<', page)
+        self.assertIn('UserCache faster in 0/1', page)
+        self.assertIn('paired_ratio</code> as UserCache time ÷ reference time', page)
+        self.assertNotIn('>1.100x<', page)
+
+    def test_published_page_links_only_the_main_report_and_upstream_helper(self):
+        report = self.report()
+        page = renderer.render(report, Path('/tmp/results/result.json'), Path('/tmp/BENCH_RESULT_PERSISTENCE.html'))
+        self.assertEqual(external_links(page), ['BENCH_RESULT.html', report['upstream_helper']])
+        anchors = {href[1:] for href in re.findall(r'href="(#[^"]*)"', page)}
+        self.assertTrue(anchors)
+        self.assertEqual({anchor for anchor in anchors if f'id="{anchor}"' not in page}, set())
 
     def test_source_archive_and_same_process_http_scope_are_visible(self):
         report = self.report()
         report['source_archive'] = dict(file='source-inputs.tar.gz', sha256='a' * 64, bytes=12345)
         page = renderer.render(report, Path('/tmp/results/result.json'), Path('/tmp/report.html'))
-        self.assertIn('Download source-input archive (workspace artifact)', page)
+        self.assertNotIn('href="source-inputs.tar.gz"', page)
+        self.assertEqual(external_links(page), [report['upstream_helper']])
         self.assertIn('12,345 bytes', page)
         self.assertIn('a' * 64, page)
         self.assertIn('same Go process and share its CPU affinity', page)

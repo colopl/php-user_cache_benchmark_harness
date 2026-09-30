@@ -64,6 +64,16 @@ function render(string $root, array $args, string $output): string
 	return $html;
 }
 
+function embedded(string $html): array
+{
+	if (substr_count($html, '<script id="embedded-result" type="application/json">') !== 1
+		|| !preg_match('#<script id="embedded-result" type="application/json">(.*?)</script>#s', $html, $match)) {
+		fail('Report must embed exactly one JSON result');
+	}
+
+	return json_decode($match[1], true, 512, JSON_THROW_ON_ERROR);
+}
+
 function expect(string $html, array $needles, bool $present = true): void
 {
 	foreach ($needles as $needle) {
@@ -80,12 +90,13 @@ if (!mkdir($tmp . '/site', 0777, true)) {
 }
 
 try {
-	write_json($tmp . '/cli-read.json', ['environment' => ['php_version' => PHP_VERSION], 'aggregation' => 'median across 3 runs', 'read' => [
+	$cliRead = ['environment' => ['php_version' => 'x</script><script>alert(1)</script>'], 'aggregation' => 'median across 3 runs', 'read' => [
 		cli_row('case_a', 'user_cache', 1.0),
 		cli_row('case_a', 'apcu_igbinary', 4.0),
 		cli_row('case_b', 'user_cache', 2.0),
 		cli_row('case_b', 'apcu_igbinary', 1.0),
-	]]);
+	]];
+	write_json($tmp . '/cli-read.json', $cliRead);
 	write_json($tmp . '/fpm-once-php.json', fpm_fixture(['user_cache', 'apcu'], ['user_cache' => 3.0, 'apcu' => 4.0]));
 	write_json($tmp . '/fpm-once-igbinary.json', fpm_fixture(['user_cache', 'apcu_igbinary'], ['user_cache' => 5.0, 'apcu_igbinary' => 10.0]));
 	$bulkRows = [];
@@ -137,21 +148,57 @@ try {
 		'UserCache vs FrankenPHP zval.h reference',
 		'measured 2026-09-23T05:53:15+00:00',
 		'<code>x&lt;/script&gt;y</code>',
-		'<td class="num winner-cell">0.900x',
-		'<td class="num slower-cell">1.050x †',
+		'<td class="num winner-cell">1.111x<span class="small">1.053–1.176</span>',
+		'<td class="num slower-cell">0.952x †<span class="small">0.909–0.990</span>',
 		'<td class="num winner-cell">1.200x',
 		'2 workers, 100 ops/request',
 		'CPU affinity</th><td><code>0-3</code>',
 		'median across 3 runs',
+		'UserCache fastest in 1/2',
+		'vs APCu/igbinary</dt><dd>1.41x faster</dd>',
+		'FrankenPHP: PHP fetch batches vs zval.h reference',
+		'<a href="#summary-frankenphp">vs FrankenPHP</a>',
+		'<a href="#data">Data</a>',
+		'<code>results.bulk_read[0]</code>',
+		'<code>bulk-read-32.json</code>',
 	]);
 	/* UserCache from the php-serializer run must not be paired with APCu/igbinary. */
-	expect($html, ['3.33x', 'is a smoke run'], false);
+	expect($html, ['3.33x', 'is a smoke run', '<script>alert(1)', $tmp], false);
+	foreach (['summary-apcu-igbinary', 'summary-frankenphp', 'cli-read', 'fpm-once', 'bulk-read', 'workloads', 'notes', 'environment', 'data'] as $id) {
+		expect($html, ['id="' . $id . '"']);
+	}
+
+	$data = embedded($html);
+	if ($data['schema'] !== 'user_cache_benchmark_report' || $data['schema_version'] !== 1 || $data['cpu_affinity'] !== '0-3' || $data['aggregation'] !== 'median across 3 runs') {
+		fail('Embedded JSON header is wrong');
+	}
+	if ($data['results']['cli_read']['data'] !== json_decode((string) file_get_contents($tmp . '/cli-read.json'), true) || $data['results']['cli_read']['source'] !== 'cli-read.json' || $data['results']['cli_write'] !== null) {
+		fail('Embedded JSON must carry the CLI input unchanged with its source');
+	}
+	if (count($data['results']['fpm_read_once']) !== 2 || $data['results']['fpm_read_once'][1]['label'] !== 'APCu serializer=igbinary') {
+		fail('Embedded JSON must carry each FPM run');
+	}
+	$headToHead = $data['summary']['vs_apcu_igbinary']['cli_read'];
+	if ($headToHead['workloads'] !== 2 || $headToHead['user_cache_faster'] !== 1 || abs($headToHead['geomean_speedup'] - sqrt(2.0)) > 1e-12 || $headToHead['speedups']['case_a'] !== 4.0) {
+		fail('Embedded head-to-head summary is wrong');
+	}
+	if (abs($data['summary']['bulk_read'][0]['speedup_vs_apcu_igbinary_fetch_multiple'] - 8.0) > 1e-12 || $data['summary']['bulk_read'][0]['user_cache_fastest'] !== true) {
+		fail('Embedded bulk summary is wrong');
+	}
+	$franken = $data['summary']['frankenphp'];
+	if ($franken['source'] !== 'BENCH_RESULT_PERSISTENCE.html' || $franken['groups'][0]['user_cache_faster'] !== 1 || $franken['groups'][0]['reference_faster'] !== 1
+		|| abs($franken['groups'][0]['geomean'] - sqrt(1 / (0.9 * 1.05))) > 1e-12 || $franken['groups'][3]['metric'] !== 'throughput_ratio') {
+		fail('Embedded FrankenPHP summary is wrong');
+	}
 
 	$persistence['smoke_only'] = true;
 	write_json($tmp . '/result.json', $persistence);
 	$html = render($root, ['--cli-read', $tmp . '/cli-read.json', '--persistence', $tmp . '/result.json'], $tmp . '/site/json.html');
 	expect($html, ['UserCache vs FrankenPHP zval.h reference', 'is a smoke run']);
-	expect($html, ['FrankenPHP persistence comparison</a>'], false);
+	expect($html, ['FrankenPHP persistence comparison</a>', 'FrankenPHP: PHP fetch batches'], false);
+	if (embedded($html)['summary']['frankenphp']['performance_evidence'] !== false) {
+		fail('A smoke persistence run must not be marked as performance evidence');
+	}
 } finally {
 	foreach (array_merge(glob($tmp . '/site/*') ?: [], glob($tmp . '/*') ?: []) as $path) {
 		if (is_file($path)) {

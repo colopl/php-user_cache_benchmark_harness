@@ -103,10 +103,10 @@ try {
 		}
 	}
 
-	if (substr_count($html, '1/1 UserCache wins') !== 2) {
+	if (substr_count($html, 'UserCache fastest in 1/1') !== 2) {
 		fail('Expected each FPM serializer section to report a UserCache win.');
 	}
-	if (str_contains($html, '0/1 UserCache wins')) {
+	if (str_contains($html, 'UserCache fastest in 0/1')) {
 		fail('Renderer incorrectly compared UserCache from one serializer run with APCu from another.');
 	}
 } finally {

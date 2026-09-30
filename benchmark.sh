@@ -63,6 +63,15 @@ case "${1:-}" in
 		shift
 		exec "${ROOT}/scripts/build_frankenphp.sh" "${@}"
 		;;
+	--fpm-instructions)
+		shift
+		# Instruction counts do not depend on CPU placement; the runner takes the benchmark lock itself.
+		exec python3 "${ROOT}/scripts/fpm_instructions.py" "${@}"
+		;;
+	--cli-instructions)
+		shift
+		exec python3 "${ROOT}/scripts/cli_instructions.py" "${@}"
+		;;
 esac
 
 PHP_CLI_BIN=${PHP_CLI_BIN:-"${ROOT}/../sapi/cli/php"}
@@ -121,12 +130,18 @@ Usage: ./benchmark.sh OPTIONS
        ./benchmark.sh --micro MICRO_OPTIONS
        ./benchmark.sh --persistence PERSISTENCE_OPTIONS
        ./benchmark.sh --build-persistence BUILD_OPTIONS
+       ./benchmark.sh --fpm-instructions FPM_INSTRUCTION_OPTIONS
+       ./benchmark.sh --cli-instructions CLI_INSTRUCTION_OPTIONS
 
 Independent suites (use the mode first, followed by --help for its options):
   --micro               All diagnostic CLI microbenchmarks; optional before/after.
   --persistence         Build/run FrankenPHP comparisons; write
                         BENCH_RESULT_PERSISTENCE.html.
   --build-persistence   Build an isolated ZTS/shared-embed PHP and FrankenPHP host.
+  --fpm-instructions    Callgrind instructions of one FPM benchmark request per
+                        case (php-cgi replay); optional before/after build.
+  --cli-instructions    Callgrind instructions of one CLI read, write and bulk
+                        operation per case; optional before/after build.
 
 Runs the UserCache read-heavy benchmark set, adds write workload
 context, and writes a combined BENCH_RESULT.html.
