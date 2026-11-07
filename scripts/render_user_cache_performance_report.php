@@ -20,6 +20,7 @@ final class UcPerformanceReport
 	private array $bulkPaths = [];
 	private ?string $persistencePath = null;
 	private ?string $cpus = null;
+	private string $yacLabel = 'Yac';
 	private string $output;
 
 	public function __construct()
@@ -127,6 +128,9 @@ final class UcPerformanceReport
 	private function render(?array $cliRead, ?array $cliWrite, ?array $resident, array $fpmOnceRuns, array $fpmHotRuns, array $bulkRuns, ?array $persistence): string
 	{
 		$generatedAt = gmdate(DATE_ATOM);
+		$environment = $cliRead['environment'] ?? $fpmOnceRuns[0]['data']['environment'] ?? $fpmHotRuns[0]['data']['environment'] ?? [];
+		/* Yac 3 has no yac.serializer; older results recorded 'php'. */
+		$this->yacLabel = ($environment['ini']['yac.serializer'] ?? false) === 'php' ? 'Yac/php' : 'Yac';
 		$aggregation = $this->aggregation($cliRead, $cliWrite, $resident, $fpmOnceRuns, $fpmHotRuns, $bulkRuns);
 		$scenarios = $this->scenarios($cliRead, $cliWrite, $fpmOnceRuns, $fpmHotRuns);
 		$headToHead = $this->headToHead(self::PRIMARY_RIVAL, $cliRead, $cliWrite, $fpmOnceRuns, $fpmHotRuns);
@@ -563,6 +567,15 @@ code {
 			'user_cache.shm_size' => (string) ($ini['user_cache.shm_size'] ?? ''),
 			'Loaded extensions' => $loaded !== [] ? implode(', ', $loaded) : 'none',
 		];
+		$versions = [];
+		foreach (is_array($environment['extension_versions'] ?? null) ? $environment['extension_versions'] : [] as $name => $version) {
+			if (is_string($version)) {
+				$versions[] = $name . ' ' . $version;
+			}
+		}
+		if ($versions !== []) {
+			$rows['Extension versions'] = implode(', ', $versions);
+		}
 		if (isset($cliRead['aggregation'])) {
 			$rows['Aggregation'] = (string) $cliRead['aggregation'];
 		}
@@ -1297,7 +1310,7 @@ code {
 			'user_cache' => 'UserCache',
 			'apcu' => 'APCu/php',
 			'apcu_igbinary' => 'APCu/igbinary',
-			'yac' => 'Yac/php',
+			'yac' => $this->yacLabel,
 			'yac_fetch_multiple' => 'Yac get array',
 			'yac_fetch_loop' => 'Yac get loop',
 			'user_cache_fetch_multiple' => 'UserCache fetchMultiple',

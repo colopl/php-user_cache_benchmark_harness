@@ -194,7 +194,10 @@ micro and persistence modes have the requirements described above.
 
 The wrapper builds APCu, igbinary and Yac into `runtime/extensions/` when their
 modules are missing. APCu and Yac are built from upstream `master` by default.
-Yac 2.4.0 or newer is required for a distinct cache-miss default value. Generated benchmark output is written under `results/`.
+Yac 2.4.0 or newer is required for a distinct cache-miss default value. Yac 3.0.0
+removed `yac.serializer`: it encodes arrays and `stdClass` with its own serializer
+and other objects with `serialize()`. Older Yac must run with `yac.serializer=php`.
+Generated benchmark output is written under `results/`.
 
 ## Quick Run
 
@@ -364,7 +367,8 @@ Scripts under `scripts/` that are run directly are not pinned; wrap them in
 
 `yac`
 : [Yac](https://github.com/laruence/yac) with `Yac::set()`, `get()` and
-  `get(array)`, plus per-key loops. Shown as `Yac/php`. Cache misses and failed
+  `get(array)`, plus per-key loops. Shown as `Yac` (`Yac/php` for results from Yac
+  before 3.0.0, which ran with `yac.serializer=php`). Cache misses and failed
   writes fail the workload. CLI and FPM keys are shortened for every backend
   before timing to fit Yac's 48-byte key limit, including write indexes.
 
@@ -372,7 +376,7 @@ Scripts under `scripts/` that are run directly are not pinned; wrap them in
 
 `Faster` lists all measured backends in the same cell, fastest first. Each
 ratio is the backend's time divided by the fastest time: for example,
-`Yac/php 1.00x`, `APCu/php 1.25x`, `UserCache 2.00x`. Lower ratios are better.
+`Yac 1.00x`, `APCu/php 1.25x`, `UserCache 2.00x`. Lower ratios are better.
 The fastest timing cells have a green background; ties are all highlighted.
 Invalid or missing timing measurements do not enter the ranking.
 

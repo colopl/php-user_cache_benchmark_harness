@@ -71,7 +71,7 @@ try {
     foreach ($reports as $html) {
         check(!str_contains($html, 'Faster/UserCache'), 'Old heading remains');
         check(str_contains($html, '>Faster</th>'), 'Missing Faster heading');
-        check(str_contains($html, 'APCu/php 1.00x</span><span class="ranking">Yac/php 1.00x'), 'Tied fastest backends must both appear first');
+        check(str_contains($html, 'APCu/php 1.00x</span><span class="ranking">Yac 1.00x'), 'Tied fastest backends must both appear first');
         check(substr_count($html, '<td class="num winner-cell">') === 2, 'Both tied fastest cells must be colored');
         check(str_contains($html, 'Memory Usage'), 'Missing memory section');
         check(str_contains($html, 'memory-best">per fetch 0 B'), 'Zero heap use must win');

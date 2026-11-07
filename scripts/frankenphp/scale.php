@@ -5,6 +5,16 @@ $scaleKeys = array_map(fn($i) => 'scale-key-' . $i, range(0, 31));
 $scaleText = str_repeat('w', 300);
 $scalePacked = range(0, 7);
 
+function uc_bench_graph_pins(): int {
+    /* UserCache reports graph pins only in phpinfo(). */
+    ob_start();
+    (new ReflectionExtension('user_cache'))->info();
+    if (!preg_match('/^Graph pinned references\D*(\d+)/m', strip_tags(ob_get_clean()), $match)) {
+        throw new RuntimeException('phpinfo() has no graph pin count');
+    }
+    return (int) $match[1];
+}
+
 function scale_request(): void {
     global $scaleCache, $scaleKeys, $scaleText, $scalePacked;
     $backend = $_GET['backend'] ?? 'user_cache';
@@ -35,7 +45,7 @@ function scale_request(): void {
         $result['ready'] = true;
     } elseif ($action === 'status') {
         $status = UserCache\Cache::getStatus();
-        $result['pins'] = $status->getGraphPinnedReferences();
+        $result['pins'] = uc_bench_graph_pins();
         $result['shared_used'] = $status->getUsedMemory();
         $result['reference_persistent_bytes'] = uc_bench_reference_persistent_bytes();
         $result['php_heap'] = memory_get_usage();

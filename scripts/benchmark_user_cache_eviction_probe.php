@@ -113,7 +113,7 @@ final class UcEvictionUserCacheBackend extends UcEvictionAbstractBackend
 
 		return [
 			'evictions' => $status->getEvictionCount(),
-			'expunges' => $status->getExpungeCount(),
+			'expunges' => method_exists($status, 'getExpungeCount') ? $status->getExpungeCount() : 0,
 			'used' => $status->getUsedMemory(),
 			'entries' => $status->getEntryCount(),
 		];

@@ -68,12 +68,27 @@ def delta_percent(before, current):
     return (current - before) / before * 100 if before else None
 
 
+def boundary_segment_name(lock):
+    """PUC.<first 12 bytes of sha256(salt, lock id, generation)>, the name ext/user_cache derives for a boundary."""
+    try:
+        salt = (lock.parent / 'salt').read_bytes()
+        with open(lock, 'rb') as handle:
+            handle.seek(48)
+            generation = handle.read(8)
+    except OSError:
+        return None
+    if len(generation) != 8 or generation == bytes(8):
+        return None
+    return 'PUC.' + hashlib.sha256(salt + lock.stem.encode() + generation).digest()[:12].hex()
+
+
 def remove_boundary_segments(lock_root, shm_directory=SHM_DIRECTORY):
     """Boundary segments outlive their processes; the private directory's lock files name them."""
     removed = []
     for lock in Path(lock_root).glob('.PhpUserCacheBnd.*/*.lock'):
-        segment = Path(shm_directory) / ('PUC.' + lock.stem)
-        if segment.exists():
+        name = boundary_segment_name(lock)
+        segment = Path(shm_directory) / name if name is not None else None
+        if segment is not None and segment.exists():
             segment.unlink()
             removed.append(segment.name)
     return removed

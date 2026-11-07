@@ -1,5 +1,15 @@
 <?php
 /* All values are built at run time; OPcache/JIT is disabled by the driver. */
+function uc_bench_graph_pins(): int {
+    /* UserCache reports graph pins only in phpinfo(). */
+    ob_start();
+    (new ReflectionExtension('user_cache'))->info();
+    if (!preg_match('/^Graph pinned references\D*(\d+)/m', strip_tags(ob_get_clean()), $match)) {
+        throw new RuntimeException('phpinfo() has no graph pin count');
+    }
+    return (int) $match[1];
+}
+
 function bench_payload(string $kind): mixed {
     return match ($kind) {
         'null' => null, 'bool' => true, 'int' => 12345, 'double' => 1.2345,
@@ -101,7 +111,7 @@ function benchmark(): void {
         'reference_persistent_after_seed' => $persistentAfterSeed,
         'php_heap_after_warm' => $heapBefore, 'php_heap_before' => $heapBefore, 'php_heap_after' => memory_get_usage(),
         'php_peak_heap' => memory_get_peak_usage(),
-        'graph_pins' => $status->getGraphPinnedReferences(),
+        'graph_pins' => uc_bench_graph_pins(),
         'shared_used' => $status->getUsedMemory(),
     ];
     header('Content-Type: application/json');

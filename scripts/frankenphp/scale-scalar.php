@@ -3,6 +3,16 @@
 $cache = UserCache\Cache::getPool('scalar-http');
 $keys = array_map(fn($i) => 'key-' . $i, range(0, 31));
 
+function uc_bench_graph_pins(): int {
+    /* UserCache reports graph pins only in phpinfo(). */
+    ob_start();
+    (new ReflectionExtension('user_cache'))->info();
+    if (!preg_match('/^Graph pinned references\D*(\d+)/m', strip_tags(ob_get_clean()), $match)) {
+        throw new RuntimeException('phpinfo() has no graph pin count');
+    }
+    return (int) $match[1];
+}
+
 function scalar_request(): void {
     global $cache, $keys;
     $backend = $_GET['backend'] ?? 'user_cache';
@@ -29,7 +39,7 @@ function scalar_request(): void {
         $result['ready'] = true;
     } elseif ($action === 'status') {
         $status = UserCache\Cache::getStatus();
-        $result += ['pins' => $status->getGraphPinnedReferences(),
+        $result += ['pins' => uc_bench_graph_pins(),
             'shared_used' => $status->getUsedMemory(), 'php_heap' => memory_get_usage(),
             'reference_persistent_bytes' => uc_bench_reference_persistent_bytes()];
     } else {

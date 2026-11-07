@@ -2,16 +2,13 @@ diff --git a/frankenphp.c b/frankenphp.c
 index 732dcfb..6e0e257 100644
 --- a/frankenphp.c
 +++ b/frankenphp.c
-@@ -1,4 +1,8 @@
+@@ -1,4 +1,5 @@
  #include "frankenphp.h"
 +#include <ext/user_cache/php_user_cache.h>
-+#if !defined(PHP_UCACHE_HOST_API_VERSION) || PHP_UCACHE_HOST_API_VERSION != 1
-+#error "This adapter requires user_cache host API version 1"
-+#endif
  #include <SAPI.h>
  #include <Zend/zend_alloc.h>
  #include <Zend/zend_exceptions.h>
-@@ -52,7 +56,7 @@
+@@ -52,7 +53,7 @@
  
  #include "_cgo_export.h"
  #include "frankenphp_arginfo.h"
@@ -20,7 +17,7 @@ index 732dcfb..6e0e257 100644
  /* The persistent_zval helpers are only compiled in when a consumer needs
   * them. The step that lands the first real caller (background workers)
   * will drop this guard. */
-@@ -126,6 +130,16 @@ HashTable *main_thread_env = NULL;
+@@ -126,6 +127,16 @@ HashTable *main_thread_env = NULL;
  
  static THREAD_LOCAL uintptr_t thread_index;
  static THREAD_LOCAL bool is_worker_thread = false;
@@ -37,7 +34,7 @@ index 732dcfb..6e0e257 100644
  static THREAD_LOCAL HashTable *sandboxed_env = NULL;
  /* prepared_env holds entries from php(_server)'s `env KEY VAL`, exposed to
   * getenv() and merged into $_ENV when 'E' is in variables_order. Separate from
-@@ -268,7 +282,7 @@ static pthread_once_t kill_signal_handler_installed = PTHREAD_ONCE_INIT;
+@@ -268,7 +279,7 @@ static pthread_once_t kill_signal_handler_installed = PTHREAD_ONCE_INIT;
   * pthread_kill when this is false, so a sigaction failure (invalid
   * signal number, exhausted handler slots, etc.) can't deliver the
   * signal with its default action (process termination). */
@@ -46,7 +43,7 @@ index 732dcfb..6e0e257 100644
  static void install_kill_signal_handler(void) {
    /* No SA_RESTART so syscalls return EINTR rather than being restarted.
     * SA_ONSTACK guards against an accidental process-level delivery to a
-@@ -279,7 +293,7 @@ static void install_kill_signal_handler(void) {
+@@ -279,7 +290,7 @@ static void install_kill_signal_handler(void) {
    sigemptyset(&sa.sa_mask);
    sa.sa_flags = SA_ONSTACK;
    if (sigaction(FRANKENPHP_KILL_SIGNAL, &sa, NULL) == 0) {
@@ -55,7 +52,7 @@ index 732dcfb..6e0e257 100644
    }
  }
  #endif
-@@ -313,14 +327,14 @@ void frankenphp_force_kill_thread(force_kill_slot slot) {
+@@ -313,14 +324,14 @@ void frankenphp_force_kill_thread(force_kill_slot slot) {
  
    /* Atomic stores first: by the time the thread wakes (signal-driven or
     * natural) the VM sees them and bails through zend_timeout(). */
@@ -73,7 +70,7 @@ index 732dcfb..6e0e257 100644
      pthread_kill(slot.tid, FRANKENPHP_KILL_SIGNAL);
    }
  #elif defined(PHP_WIN32)
-@@ -854,9 +868,15 @@ PHP_FUNCTION(frankenphp_handle_request) {
+@@ -854,9 +865,15 @@ PHP_FUNCTION(frankenphp_handle_request) {
  
    struct go_frankenphp_worker_handle_request_start_return result =
        go_frankenphp_worker_handle_request_start(thread_index);
@@ -89,7 +86,7 @@ index 732dcfb..6e0e257 100644
      RETURN_FALSE;
    }
  
-@@ -920,6 +940,15 @@ PHP_FUNCTION(frankenphp_handle_request) {
+@@ -920,6 +937,15 @@ PHP_FUNCTION(frankenphp_handle_request) {
      zval_ptr_dtor(&retval);
    }
  
@@ -105,7 +102,7 @@ index 732dcfb..6e0e257 100644
    RETURN_TRUE;
  }
  
-@@ -1064,8 +1093,15 @@ static const zend_function_entry frankenphp_test_hook_functions[] = {
+@@ -1064,8 +1090,15 @@ static const zend_function_entry frankenphp_test_hook_functions[] = {
             arginfo_frankenphp_test_persist_roundtrip) PHP_FE_END};
  #endif
  
@@ -121,7 +118,7 @@ index 732dcfb..6e0e257 100644
  #ifndef PHP_WIN32
    /* MINIT runs once per ZTS thread — guard the atfork registration */
    static pthread_once_t atfork_once = PTHREAD_ONCE_INIT;
-@@ -1111,9 +1147,15 @@ static zend_module_entry frankenphp_module = {
+@@ -1111,9 +1144,15 @@ static zend_module_entry frankenphp_module = {
      "frankenphp",
      ext_functions,         /* function table */
      PHP_MINIT(frankenphp), /* initialization */
@@ -137,7 +134,7 @@ index 732dcfb..6e0e257 100644
      NULL,                  /* information */
      TOSTRING(FRANKENPHP_VERSION),
      STANDARD_MODULE_PROPERTIES};
-@@ -1122,6 +1164,18 @@ static int frankenphp_startup(sapi_module_struct *sapi_module) {
+@@ -1122,6 +1161,18 @@ static int frankenphp_startup(sapi_module_struct *sapi_module) {
    php_import_environment_variables = get_full_env;
  
    int result = php_module_startup(sapi_module, &frankenphp_module);
@@ -156,7 +153,7 @@ index 732dcfb..6e0e257 100644
  #ifndef PHP_WIN32
    if (result == SUCCESS) {
      const int signals[] = {SIGSEGV, SIGBUS, SIGFPE};
-@@ -1432,7 +1486,6 @@ sapi_module_struct frankenphp_sapi_module = {
+@@ -1432,7 +1483,6 @@ sapi_module_struct frankenphp_sapi_module = {
      frankenphp_register_variables, /* register server variables */
      frankenphp_log_message,        /* Log message */
      NULL,                          /* Get request time */
@@ -164,14 +161,14 @@ index 732dcfb..6e0e257 100644
  
      STANDARD_SAPI_MODULE_PROPERTIES};
  
-@@ -1517,7 +1570,16 @@ static void *php_thread(void *arg) {
+@@ -1517,7 +1567,16 @@ static void *php_thread(void *arg) {
  
        frankenphp_update_request_context();
  
 +      if (uc_adapter_managed &&
 +          php_ucache_exec_prepare(is_worker_thread
-+              ? PHP_UCACHE_EXEC_PERSISTENT
-+              : PHP_UCACHE_EXEC_REQ, NULL) == FAILURE) {
++              ? PHP_UCACHE_MODE_PERSISTENT
++              : PHP_UCACHE_MODE_REQ, NULL) == FAILURE) {
 +        zend_bailout();
 +      }
        if (UNEXPECTED(php_request_startup() == FAILURE)) {
@@ -181,7 +178,7 @@ index 732dcfb..6e0e257 100644
          /* Request startup failed, bail out to zend_catch */
          frankenphp_log_message("Request startup failed, thread is unhealthy",
                                 LOG_ERR);
-@@ -1538,6 +1600,8 @@ static void *php_thread(void *arg) {
+@@ -1538,6 +1597,8 @@ static void *php_thread(void *arg) {
  
        /* Execute the PHP script, potential bailout to zend_catch */
        php_execute_script(&file_handle);
@@ -190,7 +187,7 @@ index 732dcfb..6e0e257 100644
  #ifndef PHP_WIN32
        if (UNEXPECTED(is_forked_child)) {
          _exit(EG(exit_status));
-@@ -1578,6 +1642,7 @@ static void *php_thread(void *arg) {
+@@ -1578,6 +1639,7 @@ static void *php_thread(void *arg) {
      }
  #endif
  

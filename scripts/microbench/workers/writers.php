@@ -220,7 +220,7 @@ foreach ($allKeys as $worker => $keys) {
 $final = Cache::getStatus();
 if ($final->getEntryCount() !== $distinctKeys ||
     $final->getEvictionCount() !== $status->getEvictionCount() ||
-    $final->getExpungeCount() !== $status->getExpungeCount()) {
+    (method_exists($final, 'getExpungeCount') && $final->getExpungeCount() !== $status->getExpungeCount())) {
     $errors++;
     $failures[] = 'entry count or eviction changed';
 }

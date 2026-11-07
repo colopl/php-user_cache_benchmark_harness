@@ -357,6 +357,12 @@ function uc_bench_unavailable_reason_to_string(mixed $reason): ?string
 	return (string) $reason;
 }
 
+/* Yac 3 dropped yac.serializer: arrays and stdClass use its own encoder, other objects serialize(). */
+function uc_bench_yac_label(mixed $serializer): string
+{
+	return $serializer === 'php' ? 'Yac/php' : 'Yac';
+}
+
 function uc_bench_user_cache_status(): array
 {
 	$status = UserCache\Cache::getStatus();
@@ -584,8 +590,12 @@ final class UcBenchYacBackend extends UcBenchAbstractBackend
 			$this->unavailable('Yac 2.4.0 or newer is required for unambiguous cache misses');
 			return;
 		}
-		if (ini_get('yac.serializer') !== 'php' || (int) ini_get('yac.compress_threshold') !== -1) {
-			$this->unavailable('Yac requires yac.serializer=php and yac.compress_threshold=-1');
+		if ((int) ini_get('yac.compress_threshold') !== -1) {
+			$this->unavailable('Yac requires yac.compress_threshold=-1');
+			return;
+		}
+		if (version_compare((string) phpversion('yac'), '3.0.0', '<') && ini_get('yac.serializer') !== 'php') {
+			$this->unavailable('Yac before 3.0.0 requires yac.serializer=php');
 			return;
 		}
 		try {
@@ -603,7 +613,7 @@ final class UcBenchYacBackend extends UcBenchAbstractBackend
 
 	public function label(): string
 	{
-		return 'Yac/php set/get (compression disabled)';
+		return uc_bench_yac_label(ini_get('yac.serializer')) . ' set/get (compression disabled)';
 	}
 
 	public function memoryReserved(): ?int
@@ -2862,6 +2872,11 @@ final class UcBenchRunner
 				'yac.values_memory_size' => ini_get('yac.values_memory_size'),
 
 			],
+			'extension_versions' => [
+				'apcu' => phpversion('apcu'),
+				'igbinary' => phpversion('igbinary'),
+				'yac' => phpversion('yac'),
+			],
 			'opcache_jit' => is_array($opcacheStatus) ? ($opcacheStatus['jit'] ?? null) : null,
 		];
 	}
@@ -2896,8 +2911,11 @@ final class UcBenchRunner
 
 final class UcBenchHtmlReport
 {
+	private static string $yacLabel = 'Yac';
+
 	public static function render(array $result, string $jsonPath): string
 	{
+		self::$yacLabel = uc_bench_yac_label($result['environment']['ini']['yac.serializer'] ?? false);
 		$title = 'UserCache\Cache Benchmark Result';
 		$readTable = self::metricTable($result['read'], 'mean_operation_us', 'Read latency');
 		$writeTable = self::metricTable($result['write'], 'mean_store_us', 'Store latency');
@@ -3542,7 +3560,7 @@ summary {
 			'user_cache' => 'UserCache',
 			'apcu' => 'APCu/php',
 			'apcu_igbinary' => 'APCu/igbinary',
-			'yac' => 'Yac/php',
+			'yac' => self::$yacLabel,
 			default => $backend,
 		};
 	}

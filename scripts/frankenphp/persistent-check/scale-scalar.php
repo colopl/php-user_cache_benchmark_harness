@@ -21,6 +21,16 @@ $payloads = [
 $lastCounter = -1;
 $requests = 0;
 
+function uc_bench_graph_pins(): int {
+    /* UserCache reports graph pins only in phpinfo(). */
+    ob_start();
+    (new ReflectionExtension('user_cache'))->info();
+    if (!preg_match('/^Graph pinned references\D*(\d+)/m', strip_tags(ob_get_clean()), $match)) {
+        throw new RuntimeException('phpinfo() has no graph pin count');
+    }
+    return (int) $match[1];
+}
+
 function check(bool $ok, string $what): void
 {
     if (!$ok) {
@@ -161,7 +171,7 @@ function scalar_request(): void
         $result['ready'] = true;
     } elseif ($action === 'status') {
         $status = UserCache\Cache::getStatus();
-        $result += ['pins' => $status->getGraphPinnedReferences(), 'shared_used' => $status->getUsedMemory(),
+        $result += ['pins' => uc_bench_graph_pins(), 'shared_used' => $status->getUsedMemory(),
             'php_heap' => memory_get_usage(), 'reference_persistent_bytes' => 0];
     } else {
         $count = max(1, min(100, (int) ($_GET['operations'] ?? 100)));
